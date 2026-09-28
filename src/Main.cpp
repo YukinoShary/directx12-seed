@@ -1,5 +1,6 @@
 #include "CrossWindow/CrossWindow.h"
 #include "Renderer.h"
+#include "ModelLoader.h"
 
 void xmain(int argc, const char** argv)
 {

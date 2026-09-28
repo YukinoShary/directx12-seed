@@ -2,12 +2,9 @@
 
 #include "CrossWindow/CrossWindow.h"
 #include "CrossWindow/Graphics.h"
+#include "SdkMeshModel.h"
 
-#define GLM_FORCE_SSE42 1
-#define GLM_FORCE_DEFAULT_ALIGNED_GENTYPES 1
-#define GLM_FORCE_LEFT_HANDED
-#include "glm/glm.hpp"
-#include "glm/gtc/matrix_transform.hpp"
+#include <DirectXMath.h>
 
 #include <algorithm>
 #include <chrono>
@@ -16,6 +13,7 @@
 #include <vector>
 
 #include <direct.h>
+#include "../build/Light.h"
 
 // Common Utils
 
@@ -90,28 +88,23 @@ class Renderer
     // Set up the swapchain
     void setupSwapchain(unsigned width, unsigned height);
 
-    struct Vertex
-    {
-        float position[3];
-        float color[3];
-    };
-
-    Vertex mVertexBufferData[3] = {{{1.0f, -1.0f, 0.0f}, {1.0f, 0.0f, 0.0f}},
-                                   {{-1.0f, -1.0f, 0.0f}, {0.0f, 1.0f, 0.0f}},
-                                   {{0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}}};
-
-    uint32_t mIndexBufferData[3] = {0, 1, 2};
+    SdkMeshModel mModel;
 
     std::chrono::time_point<std::chrono::steady_clock> tStart, tEnd;
     float mElapsedTime = 0.0f;
 
-    // Uniform data
     struct
     {
-        glm::mat4 projectionMatrix;
-        glm::mat4 modelMatrix;
-        glm::mat4 viewMatrix;
+        DirectX::XMFLOAT4X4 projectionMatrix;
+        DirectX::XMFLOAT4X4 modelMatrix;
+        DirectX::XMFLOAT4X4 viewMatrix;
+        DirectX::XMFLOAT4 cameraPosition;
     } uboVS;
+
+    struct alignas(16)
+    {
+        DirectX::XMFLOAT4 color;
+    } mMaterialCB;
 
     static const UINT backbufferCount = 2;
 
@@ -133,26 +126,28 @@ class Renderer
     // Current Frame
     UINT mCurrentBuffer;
     ID3D12DescriptorHeap* mRtvHeap;
+    ID3D12DescriptorHeap* mDsvHeap;
     ID3D12Resource* mRenderTargets[backbufferCount];
+    ID3D12Resource* mDepthStencil;
     IDXGISwapChain3* mSwapchain;
 
     // Resources
     D3D12_VIEWPORT mViewport;
     D3D12_RECT mSurfaceSize;
 
-    ID3D12Resource* mVertexBuffer;
-    ID3D12Resource* mIndexBuffer;
-
     ID3D12Resource* mUniformBuffer;
+    ID3D12Resource* mMaterialBuffer;
+    ID3D12Resource* mPointLightBuffer;
     ID3D12DescriptorHeap* mUniformBufferHeap;
     UINT8* mMappedUniformBuffer;
-
-    D3D12_VERTEX_BUFFER_VIEW mVertexBufferView;
-    D3D12_INDEX_BUFFER_VIEW mIndexBufferView;
+    UINT8* mMappedMaterialBuffer;
+    UINT mCbvSrvDescriptorSize;
+    UINT mTextureDescriptorBase;
 
     UINT mRtvDescriptorSize;
     ID3D12RootSignature* mRootSignature;
     ID3D12PipelineState* mPipelineState;
+    ID3D12PipelineState* mTransparentPipelineState;
 
     // Sync
     UINT mFrameIndex;

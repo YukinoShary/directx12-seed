@@ -58,11 +58,16 @@ set(BUILD_STATIC_LIBS ON)
 add_subdirectory(external/glm/glm)
 set_property(TARGET glm_static PROPERTY FOLDER "Dependencies")
 
+# DirectXTK12
+message(STATUS "Installing DirectXTK12 via submodule")
+add_subdirectory(external/DirectXTK12)
+set_property(TARGET DirectXTK12 PROPERTY FOLDER "Dependencies")
+
 # =============================================================
 
 # Sources
 
-file(GLOB_RECURSE FILE_SOURCES RELATIVE
+file(GLOB_RECURSE FILE_SOURCES CONFIGURE_DEPENDS RELATIVE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/*.h
@@ -94,11 +99,13 @@ target_link_libraries(
     CrossWindowGraphics
     CrossWindow
     glm_static
+    DirectXTK12
 )
 
 target_include_directories(
   ${PROJECT_NAME}
   PUBLIC external/glm
+  PUBLIC external/DirectXTK12/Inc
 )
 
 add_dependencies(
@@ -106,7 +113,7 @@ add_dependencies(
     CrossWindowGraphics
     CrossWindow
     glm_static
-    
+    DirectXTK12
 )
 
 target_compile_definitions(
