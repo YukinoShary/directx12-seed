@@ -42,6 +42,31 @@ void xmain(int argc, const char** argv)
                 shouldRender = false;
             }
 
+            if (event.type == xwin::EventType::MouseInput)
+            {
+                const xwin::MouseInputData data = event.data.mouseInput;
+                const bool pressed = data.state == xwin::ButtonState::Pressed;
+                if (data.button == xwin::MouseInput::Left)
+                {
+                    renderer.onMouseButton(true, pressed, false);
+                }
+                else if (data.button == xwin::MouseInput::Right)
+                {
+                    renderer.onMouseButton(false, pressed, true);
+                }
+            }
+
+            if (event.type == xwin::EventType::MouseMove)
+            {
+                const xwin::MouseMoveData data = event.data.mouseMove;
+                renderer.onMouseMove(data.deltax, data.deltay);
+            }
+
+            if (event.type == xwin::EventType::MouseWheel)
+            {
+                renderer.onMouseWheel(static_cast<float>(event.data.mouseWheel.delta));
+            }
+
             if (event.type == xwin::EventType::Close)
             {
                 window.close();

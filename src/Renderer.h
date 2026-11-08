@@ -53,6 +53,11 @@ class Renderer
     // Resize the window and internal data structures
     void resize(unsigned width, unsigned height);
 
+    // Mouse camera controls: left drag orbits, right drag pans, wheel zooms
+    void onMouseButton(bool left, bool pressed, bool isRight);
+    void onMouseMove(int deltaX, int deltaY);
+    void onMouseWheel(float delta);
+
   protected:
     // Initialize your Graphics API
     void initializeAPI(xwin::Window& window);
@@ -93,6 +98,13 @@ class Renderer
     std::chrono::time_point<std::chrono::steady_clock> tStart, tEnd;
     float mElapsedTime = 0.0f;
 
+    float mCamYaw = 0.0f;
+    float mCamPitch = 0.0f;
+    float mCamDistance = 2.5f;
+    DirectX::XMFLOAT3 mCamPan = {0.0f, 0.0f, 0.0f};
+    bool mOrbiting = false;
+    bool mPanning = false;
+
     struct
     {
         DirectX::XMFLOAT4X4 projectionMatrix;
@@ -104,6 +116,7 @@ class Renderer
     struct alignas(16)
     {
         DirectX::XMFLOAT4 color;
+        DirectX::XMFLOAT4 specular;
     } mMaterialCB;
 
     static const UINT backbufferCount = 2;

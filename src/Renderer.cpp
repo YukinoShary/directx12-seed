@@ -446,12 +446,22 @@ void Renderer::initializeResources()
         std::wstring vertPath = wpath + L"assets\\model_lit.vert.hlsl";
         std::wstring fragPath = wpath + L"assets\\model_lit.frag.hlsl";
 
-        ThrowIfFailed(D3DCompileFromFile(vertPath.c_str(), nullptr, nullptr,
-                                         "main", "vs_5_0", compileFlags, 0,
-                                         &vertexShader, &errors));
-        ThrowIfFailed(D3DCompileFromFile(fragPath.c_str(), nullptr, nullptr,
-                                         "main", "ps_5_0", compileFlags, 0,
-                                         &pixelShader, &errors));
+        auto checkCompile = [&errors](HRESULT hr)
+        {
+            if (FAILED(hr) && errors)
+            {
+                OutputDebugStringA(
+                    static_cast<const char*>(errors->GetBufferPointer()));
+            }
+            ThrowIfFailed(hr);
+        };
+
+        checkCompile(D3DCompileFromFile(vertPath.c_str(), nullptr, nullptr,
+                                        "main", "vs_5_0", compileFlags, 0,
+                                        &vertexShader, &errors));
+        checkCompile(D3DCompileFromFile(fragPath.c_str(), nullptr, nullptr,
+                                        "main", "ps_5_0", compileFlags, 0,
+                                        &pixelShader, &errors));
 
         std::vector<D3D12_INPUT_ELEMENT_DESC> inputElementDescs;
         const DirectX::Model* model = mModel.Get();
@@ -860,9 +870,19 @@ void Renderer::setupCommands()
     mCommandList->ClearRenderTargetView(rtvHandle, clearColor, 0, nullptr);
     mCommandList->ClearDepthStencilView(dsvHandle, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
     const DirectX::XMMATRIX world =
-        DirectX::XMMatrixTranslation(0.0f, mModel.GetYOffset(), 0.0f) *
-        DirectX::XMMatrixRotationY(mElapsedTime);
-    const DirectX::XMMATRIX view = DirectX::XMMatrixTranslation(0.0f, 0.0f, 2.5f);
+        DirectX::XMMatrixTranslation(0.0f, mModel.GetYOffset(), 0.0f);
+    const float cosP = cosf(mCamPitch);
+    const DirectX::XMVECTOR pan = DirectX::XMLoadFloat3(&mCamPan);
+    const DirectX::XMVECTOR camTarget =
+        DirectX::XMVectorAdd(DirectX::XMVectorZero(), pan);
+    const DirectX::XMVECTOR camOffset = DirectX::XMVectorScale(
+        DirectX::XMVectorSet(cosP * sinf(mCamYaw), sinf(mCamPitch),
+                             -cosP * cosf(mCamYaw), 0.0f),
+        mCamDistance);
+    const DirectX::XMVECTOR cameraPositionWS =
+        DirectX::XMVectorAdd(camTarget, camOffset);
+    const DirectX::XMMATRIX view = DirectX::XMMatrixLookAtLH(
+        cameraPositionWS, camTarget, DirectX::XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f));
     const DirectX::XMMATRIX projection = DirectX::XMMatrixPerspectiveFovLH(
         DirectX::XMConvertToRadians(45.0f),
         static_cast<float>(mWidth) / static_cast<float>(mHeight), 0.01f,
@@ -870,7 +890,8 @@ void Renderer::setupCommands()
     DirectX::XMStoreFloat4x4(&uboVS.modelMatrix, world);
     DirectX::XMStoreFloat4x4(&uboVS.viewMatrix, view);
     DirectX::XMStoreFloat4x4(&uboVS.projectionMatrix, projection);
-    uboVS.cameraPosition = DirectX::XMFLOAT4(0.0f, 0.0f, -2.5f, 1.0f);
+    DirectX::XMStoreFloat4(&uboVS.cameraPosition, cameraPositionWS);
+    uboVS.cameraPosition.w = 1.0f;
 
     D3D12_RANGE readRange = {0, 0};
     ThrowIfFailed(mUniformBuffer->Map(
@@ -888,14 +909,18 @@ void Renderer::setupCommands()
             }
 
             DirectX::XMFLOAT4 materialColor(1.0f, 1.0f, 1.0f, 1.0f);
+            DirectX::XMFLOAT4 materialSpecular(0.0f, 0.0f, 0.0f, 0.0f);
             if (part->materialIndex < model->materials.size())
             {
                 const auto& mat = model->materials[part->materialIndex];
                 materialColor = DirectX::XMFLOAT4(mat.diffuseColor.x, mat.diffuseColor.y,
                                                   mat.diffuseColor.z, mat.alphaValue);
+                materialSpecular = DirectX::XMFLOAT4(mat.specularColor.x, mat.specularColor.y,
+                                                     mat.specularColor.z, mat.specularPower);
             }
 
             mMaterialCB.color = materialColor;
+            mMaterialCB.specular = materialSpecular;
             D3D12_RANGE materialReadRange = {0, 0};
             ThrowIfFailed(mMaterialBuffer->Map(
                 0, &materialReadRange,
@@ -923,8 +948,6 @@ void Renderer::setupCommands()
         };
 
         std::vector<AlphaDrawItem> alphaDrawItems;
-        const DirectX::XMVECTOR cameraPositionWS =
-            DirectX::XMVectorSet(0.0f, 0.0f, -2.5f, 1.0f);
 
         for (const auto& mesh : model->meshes)
         {
@@ -1051,6 +1074,52 @@ void Renderer::setupSwapchain(unsigned width, unsigned height)
         }
     }
     mFrameIndex = mSwapchain->GetCurrentBackBufferIndex();
+}
+
+void Renderer::onMouseButton(bool left, bool pressed, bool isRight)
+{
+    if (isRight)
+    {
+        mPanning = pressed;
+    }
+    else if (left)
+    {
+        mOrbiting = pressed;
+    }
+}
+
+void Renderer::onMouseMove(int deltaX, int deltaY)
+{
+    if (mOrbiting)
+    {
+        const float sensitivity = 0.005f;
+        const float limit = DirectX::XM_PIDIV2 - 0.01f;
+        mCamYaw -= deltaX * sensitivity;
+        mCamPitch += deltaY * sensitivity;
+        mCamPitch = mCamPitch > limit ? limit : (mCamPitch < -limit ? -limit : mCamPitch);
+    }
+    else if (mPanning)
+    {
+        const float scale = mCamDistance * 0.0015f;
+        const float cosP = cosf(mCamPitch);
+        const DirectX::XMVECTOR forward = DirectX::XMVectorSet(
+            -cosP * sinf(mCamYaw), -sinf(mCamPitch), cosP * cosf(mCamYaw), 0.0f);
+        const DirectX::XMVECTOR right = DirectX::XMVector3Normalize(
+            DirectX::XMVector3Cross(DirectX::XMVectorSet(0, 1, 0, 0), forward));
+        const DirectX::XMVECTOR up = DirectX::XMVector3Cross(forward, right);
+        DirectX::XMVECTOR pan = DirectX::XMLoadFloat3(&mCamPan);
+        pan = DirectX::XMVectorAdd(
+            pan, DirectX::XMVectorScale(right, -deltaX * scale));
+        pan = DirectX::XMVectorAdd(
+            pan, DirectX::XMVectorScale(up, deltaY * scale));
+        DirectX::XMStoreFloat3(&mCamPan, pan);
+    }
+}
+
+void Renderer::onMouseWheel(float delta)
+{
+    mCamDistance *= powf(0.9f, delta);
+    mCamDistance = mCamDistance > 100.0f ? 100.0f : (mCamDistance < 0.2f ? 0.2f : mCamDistance);
 }
 
 void Renderer::resize(unsigned width, unsigned height)
