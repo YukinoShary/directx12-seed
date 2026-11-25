@@ -337,7 +337,8 @@ namespace
 	}
 }
 
-bool SdkMeshModel::LoadFromFile(ID3D12Device* device, ID3D12CommandQueue* commandQueue, const std::wstring& filePath, float yOffset)
+bool SdkMeshModel::LoadFromFile(ID3D12Device* device, ID3D12CommandQueue* commandQueue, const std::wstring& filePath, float yOffset,
+	const std::vector<std::wstring>& extraTextures)
 {
 	m_yOffset = yOffset;
 
@@ -506,23 +507,64 @@ bool SdkMeshModel::LoadFromFile(ID3D12Device* device, ID3D12CommandQueue* comman
             const std::wstring textureDirectory =
                 GetDirectoryOnly(resolvedPath);
 			EnsureReferencedTexturesAvailable(*m_model, textureDirectory);
-			auto loadedTextureFactory = m_model->LoadTextures(
+
+			// One heap for everything: [model textures][extra textures (sphere maps)][AO maps].
+			// D3D12 allows only one CBV_SRV_UAV heap to be bound, and descriptors in a
+			// shader-visible heap cannot be copied out of, so they have to share the heap.
+			const size_t textureCount = m_model->textureNames.size();
+
+			// Baked AO: for every diffuse texture, look for a matching "<name>_AO.dds".
+			// NOTE: the assets also ship "*AO.png" / "*HEAO.png" files, but those are NOT
+			// ambient occlusion -- they are colour masks (green/blue/black), so they are
+			// deliberately not used here.
+			std::vector<std::wstring> aoFiles(textureCount);
+			size_t aoCount = 0;
+			for (size_t i = 0; i < textureCount; ++i)
+			{
+				const std::wstring base = textureDirectory + L"\\" + GetAsciiPrefix(GetBaseName(m_model->textureNames[i]));
+				for (const wchar_t* suffix : { L"_AO.dds" })
+				{
+					const std::wstring candidate = base + suffix;
+					if (FileExists(candidate))
+					{
+						aoFiles[i] = GetBaseName(candidate);
+						++aoCount;
+						break;
+					}
+				}
+			}
+
+			const size_t aoBase = textureCount + extraTextures.size();
+			m_aoDescriptorBase = static_cast<UINT>(aoBase);
+			m_aoTextureIndex.assign(textureCount, -1);
+
+			m_textureFactory = std::make_unique<DirectX::EffectTextureFactory>(
 				device,
 				resourceUpload,
-				textureDirectory.empty() ? nullptr : textureDirectory.c_str(),
+				textureCount + extraTextures.size() + aoCount + 1,
 				D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
-
-			if (loadedTextureFactory)
+			if (!textureDirectory.empty())
 			{
-				m_textureFactory = std::move(loadedTextureFactory);
+				m_textureFactory->SetDirectory(textureDirectory.c_str());
 			}
-			else
+			m_model->LoadTextures(*m_textureFactory, 0);
+			for (size_t i = 0; i < extraTextures.size(); ++i)
 			{
-				m_textureFactory = std::make_unique<DirectX::EffectTextureFactory>(
-					device,
-					resourceUpload,
-					size_t(1),
-					D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
+				m_textureFactory->CreateTexture(extraTextures[i].c_str(),
+					static_cast<int>(textureCount + i));
+			}
+
+			UINT aoSlot = 0;
+			for (size_t i = 0; i < textureCount; ++i)
+			{
+				if (aoFiles[i].empty())
+				{
+					continue;
+				}
+				m_textureFactory->CreateTexture(aoFiles[i].c_str(),
+					static_cast<int>(aoBase + aoSlot));
+				m_aoTextureIndex[i] = static_cast<int>(aoSlot);
+				++aoSlot;
 			}
 			auto uploadFinished = resourceUpload.End(commandQueue);
 			uploadFinished.wait();

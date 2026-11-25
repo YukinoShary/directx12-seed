@@ -8,12 +8,19 @@ struct PointLight
 
 StructuredBuffer<PointLight> gPointLights : register(t16);
 Texture2D gAlbedo : register(t0);
+Texture2D gSphereMap : register(t1);
+Texture2D gAoMap : register(t2);
 SamplerState gSampler : register(s0);
 
 cbuffer MaterialCB : register(b1)
 {
     float4 gMaterialColor;
     float4 gMaterialSpecular;
+    float4 gMaterialAmbient;
+    float4 gMaterialEmissive;
+    float4 gMaterialToon;      // x type(0 none,1 tex,2 internal) y index z sphere w edgeSize
+    float4 gMaterialEdgeColor;
+    float4 gMaterialExtra;     // x: 1 when a baked AO map is bound
 };
 
 cbuffer SceneCB : register(b0)
@@ -41,9 +48,25 @@ struct SPIRV_Cross_Output
     float4 outFragColor : SV_Target0;
 };
 
+// Albedo / sphere textures are 8-bit sRGB content stored in BC3_UNORM, so they have to be
+// decoded before any lighting math. Everything downstream is linear; the tonemap pass
+// encodes again when it resolves the HDR target.
+float3 SrgbToLinear(float3 c)
+{
+    return (c <= 0.04045f) ? (c / 12.92f) : pow((c + 0.055f) / 1.055f, 2.4f);
+}
+
 float Wrap(float ndotl, float w)
 {
     return saturate((ndotl + w) / (1.0f + w));
+}
+
+float ToonRamp(float ndotl)
+{
+    // No toon texture is available, so approximate MMD toon ramps procedurally.
+    // Internal toon03/04/06 and sink textures get a hard-ish band; softness grows with index.
+    float softness = (gMaterialToon.x > 1.5f) ? 0.04f + 0.01f * gMaterialToon.y : 0.10f;
+    return smoothstep(0.25f - softness, 0.25f + softness, ndotl);
 }
 
 void frag_main()
@@ -51,11 +74,21 @@ void frag_main()
     float3 n = normalize(inNormal);
     float3 viewDirection = normalize(gCameraPosition.xyz - inWorldPosition);
     float4 texel = gAlbedo.Sample(gSampler, inUv);
-    float hasTexture = step(0.001f, dot(texel, texel));
-    float3 albedo = lerp(gMaterialColor.rgb, texel.rgb * gMaterialColor.rgb, hasTexture);
-    float3 baseColor = albedo;
+    // z: 1 when a diffuse map is bound (per material, not derived from the texel -- the
+    // old test read fully transparent texels as "no texture" and made the skirt opaque).
+    float hasTexture = gMaterialExtra.z;
+    float3 albedo = lerp(gMaterialColor.rgb, SrgbToLinear(texel.rgb) * gMaterialColor.rgb, hasTexture);
+    if (gMaterialExtra.x > 0.5f)
+    {
+        // Baked ambient occlusion from the model's own AO map (same UV set).
+        albedo *= gAoMap.Sample(gSampler, inUv).rgb;
+    }
+    float3 specColor = gMaterialSpecular.rgb;
+    bool isToon = gMaterialToon.x > 0.5f;
+    float specPower = (gMaterialSpecular.a < 1.0f) ? 32.0f : clamp(gMaterialSpecular.a, 1.0f, 256.0f);
 
-    float3 pointLit = float3(0.0f, 0.0f, 0.0f);
+    float3 diffuseSum = float3(0.0f, 0.0f, 0.0f);
+    float3 specularSum = float3(0.0f, 0.0f, 0.0f);
     [unroll]
     for (int i = 0; i < 2; ++i)
     {
@@ -65,22 +98,20 @@ void frag_main()
         float rangeAttenuation = saturate(1.0f - distanceToLight / gPointLights[i].range);
         rangeAttenuation *= rangeAttenuation;
 
-        float ndotl = Wrap(dot(n, l), 0.4f);
-        float3 diffuse = baseColor * gPointLights[i].color *
-                         gPointLights[i].intensity * 0.30f * ndotl *
-                          rangeAttenuation;
-
+        float3 lightColor = gPointLights[i].color * gPointLights[i].intensity * rangeAttenuation;
+        float ndotl = saturate(dot(n, l));
+        // Blend the toon band with plain lambert so the terminator is not a hard step.
+        float shade = isToon ? lerp(ToonRamp(ndotl), ndotl, 0.65f) : ndotl;
         float3 halfVector = normalize(l + viewDirection);
-        float specularFactor = pow(saturate(dot(n, halfVector)), 32.0f);
-        float3 specular = gPointLights[i].color *
-                          (gPointLights[i].intensity * 0.05f *
-                           specularFactor * saturate(dot(n, l)) *
-                           rangeAttenuation);
-        pointLit += diffuse + specular;
+        float ndoth = saturate(dot(n, halfVector));
+        diffuseSum += lightColor * 0.40f * shade;
+        specularSum += lightColor * 0.20f * pow(ndoth, specPower) * step(0.0001f, ndotl);
     }
 
-    float3 camRight = float3(gViewMatrix[0][0], gViewMatrix[1][0], gViewMatrix[2][0]);
-    float3 camUp = float3(gViewMatrix[0][1], gViewMatrix[1][1], gViewMatrix[2][1]);
+    // XMMatrixLookAtLH stores right/up in the ROWS of the view matrix; reading the columns
+    // (m[0][0], m[1][0], m[2][0]) gives a transposed, wrong vector for the headlight offset.
+    float3 camRight = float3(gViewMatrix[0][0], gViewMatrix[0][1], gViewMatrix[0][2]);
+    float3 camUp = float3(gViewMatrix[1][0], gViewMatrix[1][1], gViewMatrix[1][2]);
     // Camera-attached point light (headlight), offset up/left of the lens.
     float3 headPos = gCameraPosition.xyz - 0.4f * camRight + 0.5f * camUp;
     float3 toHead = headPos - inWorldPosition;
@@ -88,35 +119,51 @@ void frag_main()
     float3 dirLightDir = toHead / max(headDist, 0.0001f);
     float headAtten = 1.0f / (1.0f + 0.08f * headDist * headDist);
     float3 dirLightColor = float3(1.0f, 1.0f, 1.0f);
-    float dirLightIntensity = 0.65f;
+    float dirLightIntensity = 0.55f;
 
-    // Material driven specular: dielectric (skin) vs metal.
-    float3 specColor = gMaterialSpecular.rgb;
-    float specPeak = max(specColor.r, max(specColor.g, specColor.b));
-    float specPower = gMaterialSpecular.a;
-    specColor = (specPeak < 0.01f) ? float3(0.04f, 0.04f, 0.04f) : specColor;
-    specPower = (specPower < 1.0f) ? 32.0f : clamp(specPower, 8.0f, 256.0f);
-    float metal = saturate((specPeak - 0.2f) / 0.6f);
-    float3 f0 = lerp(max(specColor * 0.2f, 0.04f), baseColor, metal);
-
-    float headNdotL = dot(n, dirLightDir);
-    float3 dirLit = baseColor * (1.0f - metal * 0.7f) * dirLightColor *
-                    (dirLightIntensity * Wrap(headNdotL, 0.4f) * headAtten);
+    float headNdotL = saturate(dot(n, dirLightDir));
     float3 dirHalfVector = normalize(dirLightDir + viewDirection);
-    float hDotV = saturate(dot(dirHalfVector, viewDirection));
-    float3 fresnel = f0 + (1.0f - f0) * pow(1.0f - hDotV, 5.0f);
-    float dirSpecularFactor = pow(saturate(dot(n, dirHalfVector)), specPower) *
-                              (specPower + 8.0f) / 25.1327f;
-    float3 dirSpecular = dirLightColor * fresnel *
-                         (dirSpecularFactor * saturate(headNdotL) * headAtten * 1.2f);
+    float headNdotH = saturate(dot(n, dirHalfVector));
+    float3 headColor = dirLightColor * dirLightIntensity * headAtten;
+    // Same soft terminator as the point lights, otherwise the headlight -- the strongest
+    // light in the default view -- would put a hard toon step across the model.
+    diffuseSum += headColor * (isToon ? lerp(ToonRamp(headNdotL), headNdotL, 0.65f) : headNdotL);
+    specularSum += headColor * pow(headNdotH, specPower) * step(0.0001f, headNdotL);
 
-    float3 ambientSky = float3(0.55f, 0.57f, 0.62f);
-    float3 ambientGround = float3(0.30f, 0.28f, 0.26f);
-    float3 ambient = baseColor * lerp(ambientGround, ambientSky, n.y * 0.5f + 0.5f);
-    float3 lit = pointLit + dirLit + dirSpecular + ambient;
-    float peak = max(lit.r, max(lit.g, lit.b));
-    lit *= (peak > 1.0f) ? (1.0f / peak) : 1.0f;
-    float alpha = lerp(gMaterialColor.a, texel.a * gMaterialColor.a, hasTexture);
+    float3 lit = albedo * (gMaterialAmbient.rgb * 0.6f + diffuseSum) +
+                 specColor * albedo * specularSum * 0.45f + gMaterialEmissive.rgb;
+    // MMD sphere map: 1 = multiply, 2 = add (MMD "加算"), 3 = subtexture.
+    static const float kSphereAddStrength = 1.0f;
+    if (gMaterialToon.z > 0.5f)
+    {
+        const float3 sphereNormalView = mul(float4(n, 0.0f), gViewMatrix).xyz;
+        const float2 sphereUv = sphereNormalView.xy * 0.5f + 0.5f;
+        const float3 sphereColor = SrgbToLinear(gSphereMap.Sample(gSampler, sphereUv).rgb);
+        if (gMaterialToon.z > 1.5f && gMaterialToon.z < 2.5f)
+        {
+            // MMD adds the sphere map as-is. Lower kSphereAddStrength to 0.5f if the
+            // highlight reads too hot on the white hair.
+            lit += sphereColor * kSphereAddStrength;
+        }
+        else
+        {
+            lit *= sphereColor;
+        }
+    }
+    // Edge/outline: MMD draws it as an inverted hull, not as a fresnel rim.
+    // The rim approximation tinted the face pink and fogged the hair strands, so it is gone.
+    lit = saturate(lit);
+    float alpha = (hasTexture > 0.5f) ? texel.a : gMaterialColor.a;
+    if (gMaterialExtra.y > 0.5f)
+    {
+        // Skirt layer: translucent body with a jagged (cutout) edge.
+        // Texels below the cutoff are discarded; the rest keep their texture alpha
+        // and are alpha-blended by the transparent PSO.
+        static const float kMaskCutoff = 0.05f;
+        float maskCoverage = (hasTexture > 0.5f) ? texel.a : 1.0f;
+        clip(maskCoverage - kMaskCutoff);
+        alpha = maskCoverage;
+    }
     float transparentMask = 1.0f - step(0.999f, alpha);
     float3 clearcoat = float3(0.0f, 0.0f, 0.0f);
 

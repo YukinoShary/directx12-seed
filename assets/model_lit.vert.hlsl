@@ -34,6 +34,8 @@ void vert_main()
     float4 worldPosition = mul(float4(inPos, 1.0f), ubo_modelMatrix);
     outWorldPosition = worldPosition.xyz;
     outNormal = normalize(mul(float4(inNormal, 0.0f), ubo_modelMatrix).xyz);
+    // UVs are used as stored: the sdkmesh itself was corrected (V flipped back to the
+    // DirectX / PMX convention), so no flip is needed here.
     outUv = inUv;
     gl_Position = mul(worldPosition, mul(ubo_viewMatrix, ubo_projectionMatrix));
 }

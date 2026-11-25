@@ -2,6 +2,10 @@
 
 #include <cstring>
 #include <d3dcompiler.h>
+#include <DDSTextureLoader.h>
+#include <fstream>
+
+#include <ResourceUploadBatch.h>
 
 #pragma comment(lib, "d3dcompiler.lib")
 
@@ -38,12 +42,20 @@ Renderer::Renderer(xwin::Window& window)
     mMaterialBuffer = nullptr;
     mPointLightBuffer = nullptr;
     mUniformBufferHeap = nullptr;
+    mSphereBaseIndex = 0;
     mMappedUniformBuffer = nullptr;
     mMappedMaterialBuffer = nullptr;
 
     mRootSignature = nullptr;
     mPipelineState = nullptr;
     mTransparentPipelineState = nullptr;
+    mDepthOnlyPipelineState = nullptr;
+
+    mHdrTarget = nullptr;
+    mHdrState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    mTonemapHeap = nullptr;
+    mTonemapRootSignature = nullptr;
+    mTonemapPipelineState = nullptr;
 
     // Current Frame
     mRtvHeap = nullptr;
@@ -229,7 +241,7 @@ void Renderer::initFrameBuffer()
     {
         // Describe and create a render target view (RTV) descriptor heap.
         D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc = {};
-        rtvHeapDesc.NumDescriptors = backbufferCount;
+        rtvHeapDesc.NumDescriptors = backbufferCount + 1; // + HDR scene target
         rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
         rtvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
         ThrowIfFailed(mDevice->CreateDescriptorHeap(&rtvHeapDesc,
@@ -260,6 +272,61 @@ void Renderer::initFrameBuffer()
                                             rtvHandle);
             rtvHandle.ptr += (1 * mRtvDescriptorSize);
         }
+
+        // ---- HDR scene target (linear space) ----
+        D3D12_RESOURCE_DESC hdrDesc = {};
+        hdrDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        hdrDesc.Alignment = 0;
+        hdrDesc.Width = mWidth;
+        hdrDesc.Height = mHeight;
+        hdrDesc.DepthOrArraySize = 1;
+        hdrDesc.MipLevels = 1;
+        hdrDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        hdrDesc.SampleDesc.Count = 1;
+        hdrDesc.SampleDesc.Quality = 0;
+        hdrDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        hdrDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+        D3D12_CLEAR_VALUE hdrClear = {};
+        hdrClear.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        hdrClear.Color[0] = 0.046f;
+        hdrClear.Color[1] = 0.046f;
+        hdrClear.Color[2] = 0.046f;
+        hdrClear.Color[3] = 1.0f;
+
+        D3D12_HEAP_PROPERTIES hdrHeapProps = {};
+        hdrHeapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+        hdrHeapProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+        hdrHeapProps.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+        hdrHeapProps.CreationNodeMask = 1;
+        hdrHeapProps.VisibleNodeMask = 1;
+
+        ThrowIfFailed(mDevice->CreateCommittedResource(
+            &hdrHeapProps, D3D12_HEAP_FLAG_NONE, &hdrDesc,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, &hdrClear,
+            IID_PPV_ARGS(&mHdrTarget)));
+        mHdrState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+
+        D3D12_CPU_DESCRIPTOR_HANDLE hdrRtv(
+            mRtvHeap->GetCPUDescriptorHandleForHeapStart());
+        hdrRtv.ptr += static_cast<SIZE_T>(backbufferCount) * mRtvDescriptorSize;
+        mDevice->CreateRenderTargetView(mHdrTarget, nullptr, hdrRtv);
+
+        D3D12_DESCRIPTOR_HEAP_DESC tonemapHeapDesc = {};
+        tonemapHeapDesc.NumDescriptors = 1;
+        tonemapHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        tonemapHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        ThrowIfFailed(mDevice->CreateDescriptorHeap(&tonemapHeapDesc,
+                                                    IID_PPV_ARGS(&mTonemapHeap)));
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC hdrSrvDesc = {};
+        hdrSrvDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        hdrSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        hdrSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        hdrSrvDesc.Texture2D.MipLevels = 1;
+        mDevice->CreateShaderResourceView(
+            mHdrTarget, &hdrSrvDesc,
+            mTonemapHeap->GetCPUDescriptorHandleForHeapStart());
 
         D3D12_RESOURCE_DESC depthDesc = {};
         depthDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -326,6 +393,16 @@ void Renderer::destroyFrameBuffer()
         mDsvHeap->Release();
         mDsvHeap = nullptr;
     }
+    if (mTonemapHeap)
+    {
+        mTonemapHeap->Release();
+        mTonemapHeap = nullptr;
+    }
+    if (mHdrTarget)
+    {
+        mHdrTarget->Release();
+        mHdrTarget = nullptr;
+    }
 }
 
 void Renderer::initializeResources()
@@ -350,13 +427,31 @@ void Renderer::initializeResources()
         srvRange.OffsetInDescriptorsFromTableStart = 0;
         srvRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
 
+        // MMD sphere map (add / multiply) lives at t1.
+        D3D12_DESCRIPTOR_RANGE1 sphereRange = {};
+        sphereRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        sphereRange.NumDescriptors = 1;
+        sphereRange.BaseShaderRegister = 1;
+        sphereRange.RegisterSpace = 0;
+        sphereRange.OffsetInDescriptorsFromTableStart = 0;
+        sphereRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
+
+        // Baked AO map lives at t2.
+        D3D12_DESCRIPTOR_RANGE1 aoRange = {};
+        aoRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        aoRange.NumDescriptors = 1;
+        aoRange.BaseShaderRegister = 2;
+        aoRange.RegisterSpace = 0;
+        aoRange.OffsetInDescriptorsFromTableStart = 0;
+        aoRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
+
         D3D12_STATIC_SAMPLER_DESC samplerDesc = {};
-        samplerDesc.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        samplerDesc.Filter = D3D12_FILTER_ANISOTROPIC;
         samplerDesc.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
         samplerDesc.AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
         samplerDesc.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
         samplerDesc.MipLODBias = 0.0f;
-        samplerDesc.MaxAnisotropy = 1;
+        samplerDesc.MaxAnisotropy = 16;
         samplerDesc.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
         samplerDesc.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
         samplerDesc.MinLOD = 0.0f;
@@ -365,7 +460,7 @@ void Renderer::initializeResources()
         samplerDesc.RegisterSpace = 0;
         samplerDesc.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
-        D3D12_ROOT_PARAMETER1 rootParameters[4] = {};
+        D3D12_ROOT_PARAMETER1 rootParameters[6] = {};
         rootParameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         rootParameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         rootParameters[0].Descriptor.ShaderRegister = 0;
@@ -389,6 +484,18 @@ void Renderer::initializeResources()
         rootParameters[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         rootParameters[3].DescriptorTable.NumDescriptorRanges = 1;
         rootParameters[3].DescriptorTable.pDescriptorRanges = &srvRange;
+
+        rootParameters[4].ParameterType =
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rootParameters[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        rootParameters[4].DescriptorTable.NumDescriptorRanges = 1;
+        rootParameters[4].DescriptorTable.pDescriptorRanges = &sphereRange;
+
+        rootParameters[5].ParameterType =
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rootParameters[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        rootParameters[5].DescriptorTable.NumDescriptorRanges = 1;
+        rootParameters[5].DescriptorTable.pDescriptorRanges = &aoRange;
 
         D3D12_VERSIONED_ROOT_SIGNATURE_DESC rootSignatureDesc;
         rootSignatureDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
@@ -416,10 +523,31 @@ void Renderer::initializeResources()
         }
     }
 
+    // The toon material json has to be read first: it lists the MMD sphere maps that the
+    // model loader appends to its texture heap.
+    if (!mToonMaterials.LoadFromFile("assets\\Luna_End.materials.json"))
+    {
+        std::cerr << "Toon materials json not loaded, using default shading\n";
+    }
+
+    std::vector<std::wstring> sphereTextures;
+    for (const auto& mat : mToonMaterials.All())
+    {
+        if (mat.sphereDds.empty())
+        {
+            continue;
+        }
+        const std::wstring wideName(mat.sphereDds.begin(), mat.sphereDds.end());
+        if (std::find(sphereTextures.begin(), sphereTextures.end(), wideName) == sphereTextures.end())
+        {
+            sphereTextures.push_back(wideName);
+        }
+    }
+
     // Load SDKMESH before creating the PSO so its vertex declaration is available.
     constexpr float kModelYOffset = -0.8f;
     if (!mModel.LoadFromFile(mDevice, mCommandQueue, L"assets\\Luna_End.sdkmesh",
-                             kModelYOffset))
+                             kModelYOffset, sphereTextures))
     {
         throw std::runtime_error("Failed to load SDKMESH model");
     }
@@ -551,6 +679,27 @@ void Renderer::initializeResources()
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         mTextureDescriptorBase = 3;
 
+        // ---- MMD sphere maps (add mode etc.): assets\\<name>.dds, one SRV each ----
+        {
+            std::vector<std::string> names;
+            for (const auto& mat : mToonMaterials.All())
+            {
+                if (!mat.sphereDds.empty() &&
+                    std::find(names.begin(), names.end(), mat.sphereDds) == names.end())
+                {
+                    names.push_back(mat.sphereDds);
+                }
+            }
+
+            // The sphere maps were appended to the model texture heap by SdkMeshModel,
+            // right after the model's own textures.
+            mSphereBaseIndex = static_cast<UINT>(mModel.GetModelTextureCount());
+            for (size_t i = 0; i < names.size(); ++i)
+            {
+                mSphereTextureIndex[names[i]] = static_cast<UINT>(i);
+            }
+        }
+
         D3D12_RESOURCE_DESC uboResourceDesc;
         uboResourceDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
         uboResourceDesc.Alignment = 0;
@@ -580,7 +729,7 @@ void Renderer::initializeResources()
         D3D12_RESOURCE_DESC materialResourceDesc;
         materialResourceDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
         materialResourceDesc.Alignment = 0;
-        materialResourceDesc.Width = (sizeof(mMaterialCB) + 255) & ~255;
+        materialResourceDesc.Width = static_cast<UINT64>(kMaterialSlotStride) * kMaterialSlotCount;
         materialResourceDesc.Height = 1;
         materialResourceDesc.DepthOrArraySize = 1;
         materialResourceDesc.MipLevels = 1;
@@ -595,21 +744,12 @@ void Renderer::initializeResources()
             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
             IID_PPV_ARGS(&mMaterialBuffer)));
 
-        D3D12_CONSTANT_BUFFER_VIEW_DESC materialCbvDesc = {};
-        materialCbvDesc.BufferLocation = mMaterialBuffer->GetGPUVirtualAddress();
-        materialCbvDesc.SizeInBytes = (sizeof(mMaterialCB) + 255) & ~255;
-
-        D3D12_CPU_DESCRIPTOR_HANDLE materialCbvHandle(
-            mUniformBufferHeap->GetCPUDescriptorHandleForHeapStart());
-        materialCbvHandle.ptr += mCbvSrvDescriptorSize;
-        mDevice->CreateConstantBufferView(&materialCbvDesc, materialCbvHandle);
-
+        // The material buffer stays persistently mapped; every draw writes its own slot.
         D3D12_RANGE readRange = {0, 0};
-        mMaterialCB.color = DirectX::XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f);
         ThrowIfFailed(mMaterialBuffer->Map(
             0, &readRange, reinterpret_cast<void**>(&mMappedMaterialBuffer)));
-        memcpy(mMappedMaterialBuffer, &mMaterialCB, sizeof(mMaterialCB));
-        mMaterialBuffer->Unmap(0, nullptr);
+        memset(mMappedMaterialBuffer, 0,
+               static_cast<size_t>(kMaterialSlotStride) * kMaterialSlotCount);
 
         ThrowIfFailed(mUniformBuffer->Map(
             0, &readRange, reinterpret_cast<void**>(&mMappedUniformBuffer)));
@@ -618,11 +758,17 @@ void Renderer::initializeResources()
 
         constexpr UINT kPointLightCount = 4;
         DirectX12Seed::Light::PointLight pointLights[kPointLightCount] = {};
-        pointLights[0] = DirectX12Seed::Light::createPointLight();
-        pointLights[1].position = {0.0f, 1.8f, 1.2f};
-        pointLights[1].Range = 8.0f;
-        pointLights[1].color = {1.0f, 0.95f, 0.9f};
-        pointLights[1].Intensity = 2.2f;
+        // Key light: upper front-right, warm.
+        pointLights[0].position = {2.0f, 3.6f, 2.2f};
+        pointLights[0].Range = 14.0f;
+        pointLights[0].color = {1.0f, 0.97f, 0.93f};
+        pointLights[0].Intensity = 3.2f;
+
+        // Fill light: opposite side, cool and weak.
+        pointLights[1].position = {-2.4f, 2.8f, -2.6f};
+        pointLights[1].Range = 10.0f;
+        pointLights[1].color = {0.72f, 0.80f, 1.0f};
+        pointLights[1].Intensity = 1.7f;
 
         D3D12_RESOURCE_DESC pointLightBufferDesc = {};
         pointLightBufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -740,11 +886,30 @@ void Renderer::initializeResources()
         D3D12_DEPTH_STENCIL_DESC transparentDepthStencilDesc = depthStencilDesc;
         transparentDepthStencilDesc.DepthEnable = TRUE;
         transparentDepthStencilDesc.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-        transparentDepthStencilDesc.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        // LESS_EQUAL: the translucent pass runs after the depth-only prepass, so it has
+        // to accept surfaces whose depth was already written by that prepass.
+        transparentDepthStencilDesc.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
         transparentPsoDesc.DepthStencilState = transparentDepthStencilDesc;
 
         ThrowIfFailed(mDevice->CreateGraphicsPipelineState(
             &transparentPsoDesc, IID_PPV_ARGS(&mTransparentPipelineState)));
+
+        // Depth-only prepass for the translucent skirt: writes depth (so the skirt
+        // occludes itself and the scene correctly) but no colour.
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC depthOnlyPsoDesc = psoDesc;
+        D3D12_BLEND_DESC depthOnlyBlendDesc = opaqueBlendDesc;
+        for (UINT rt = 0; rt < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++rt)
+        {
+            depthOnlyBlendDesc.RenderTarget[rt].RenderTargetWriteMask = 0;
+        }
+        depthOnlyPsoDesc.BlendState = depthOnlyBlendDesc;
+        D3D12_DEPTH_STENCIL_DESC depthOnlyDepthDesc = depthStencilDesc;
+        depthOnlyDepthDesc.DepthEnable = TRUE;
+        depthOnlyDepthDesc.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        depthOnlyDepthDesc.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        depthOnlyPsoDesc.DepthStencilState = depthOnlyDepthDesc;
+        ThrowIfFailed(mDevice->CreateGraphicsPipelineState(
+            &depthOnlyPsoDesc, IID_PPV_ARGS(&mDepthOnlyPipelineState)));
 
         if (vertexShader)
             vertexShader->Release();
@@ -752,6 +917,106 @@ void Renderer::initializeResources()
             pixelShader->Release();
         if (errors)
             errors->Release();
+    }
+
+    // ---- Tonemap pass: full-screen triangle resolving the HDR target to the back buffer ----
+    {
+        ID3DBlob* vsBlob = nullptr;
+        ID3DBlob* psBlob = nullptr;
+        ID3DBlob* errors = nullptr;
+
+        char cwdBuffer[1024] = {};
+        _getcwd(cwdBuffer, 1024);
+        const std::string basePath = std::string(cwdBuffer) + "\\";
+        std::wstring vertPath(basePath.begin(), basePath.end());
+        vertPath += L"assets\\tonemap.vert.hlsl";
+        std::wstring fragPath(basePath.begin(), basePath.end());
+        fragPath += L"assets\\tonemap.frag.hlsl";
+
+#if defined(_DEBUG)
+        const UINT tonemapCompileFlags = D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
+#else
+        const UINT tonemapCompileFlags = 0;
+#endif
+        ThrowIfFailed(D3DCompileFromFile(vertPath.c_str(), nullptr, nullptr, "main",
+                                        "vs_5_0", tonemapCompileFlags, 0, &vsBlob, &errors));
+        ThrowIfFailed(D3DCompileFromFile(fragPath.c_str(), nullptr, nullptr, "main",
+                                        "ps_5_0", tonemapCompileFlags, 0, &psBlob, &errors));
+
+        D3D12_DESCRIPTOR_RANGE1 srvRange = {};
+        srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        srvRange.NumDescriptors = 1;
+        srvRange.BaseShaderRegister = 0;
+        srvRange.RegisterSpace = 0;
+        srvRange.OffsetInDescriptorsFromTableStart = 0;
+
+        D3D12_ROOT_PARAMETER1 param = {};
+        param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        param.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        param.DescriptorTable.NumDescriptorRanges = 1;
+        param.DescriptorTable.pDescriptorRanges = &srvRange;
+
+        D3D12_STATIC_SAMPLER_DESC sampler = {};
+        sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.MipLODBias = 0.0f;
+        sampler.MaxAnisotropy = 1;
+        sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
+        sampler.MinLOD = 0.0f;
+        sampler.MaxLOD = D3D12_FLOAT32_MAX;
+        sampler.ShaderRegister = 0;
+        sampler.RegisterSpace = 0;
+        sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC rsDesc = {};
+        rsDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+        rsDesc.Desc_1_1.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+        rsDesc.Desc_1_1.NumParameters = 1;
+        rsDesc.Desc_1_1.pParameters = &param;
+        rsDesc.Desc_1_1.NumStaticSamplers = 1;
+        rsDesc.Desc_1_1.pStaticSamplers = &sampler;
+
+        ID3DBlob* signature = nullptr;
+        ID3DBlob* sigError = nullptr;
+        ThrowIfFailed(D3D12SerializeVersionedRootSignature(&rsDesc, &signature, &sigError));
+        ThrowIfFailed(mDevice->CreateRootSignature(
+            0, signature->GetBufferPointer(), signature->GetBufferSize(),
+            IID_PPV_ARGS(&mTonemapRootSignature)));
+        signature->Release();
+        if (sigError)
+        {
+            sigError->Release();
+        }
+
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC tonemapPsoDesc = {};
+        tonemapPsoDesc.pRootSignature = mTonemapRootSignature;
+        tonemapPsoDesc.VS = {vsBlob->GetBufferPointer(), vsBlob->GetBufferSize()};
+        tonemapPsoDesc.PS = {psBlob->GetBufferPointer(), psBlob->GetBufferSize()};
+        tonemapPsoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        tonemapPsoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        tonemapPsoDesc.RasterizerState.FrontCounterClockwise = FALSE;
+        tonemapPsoDesc.RasterizerState.DepthClipEnable = TRUE;
+        tonemapPsoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask =
+            D3D12_COLOR_WRITE_ENABLE_ALL;
+        tonemapPsoDesc.DepthStencilState.DepthEnable = FALSE;
+        tonemapPsoDesc.DepthStencilState.StencilEnable = FALSE;
+        tonemapPsoDesc.SampleMask = UINT_MAX;
+        tonemapPsoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        tonemapPsoDesc.NumRenderTargets = 1;
+        tonemapPsoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        tonemapPsoDesc.SampleDesc.Count = 1;
+        ThrowIfFailed(mDevice->CreateGraphicsPipelineState(
+            &tonemapPsoDesc, IID_PPV_ARGS(&mTonemapPipelineState)));
+
+        vsBlob->Release();
+        psBlob->Release();
+        if (errors)
+        {
+            errors->Release();
+        }
     }
 
     createCommands();
@@ -824,18 +1089,16 @@ void Renderer::setupCommands()
     mCommandList->RSSetViewports(1, &mViewport);
     mCommandList->RSSetScissorRects(1, &mSurfaceSize);
 
-    ID3D12DescriptorHeap* pDescriptorHeaps[] = {mUniformBufferHeap};
-    if (auto* texHeap = mModel.GetTextureHeap())
+    // The model heap holds the model textures followed by the MMD sphere maps.
+    ID3D12DescriptorHeap* heaps[1] = {};
+    UINT heapCount = 0;
+    ID3D12DescriptorHeap* texHeap = mModel.GetTextureHeap();
+    heaps[heapCount++] = texHeap ? texHeap : mUniformBufferHeap;
+    mCommandList->SetDescriptorHeaps(heapCount, heaps);
+    if (texHeap)
     {
-        ID3D12DescriptorHeap* heaps[] = {texHeap};
-        mCommandList->SetDescriptorHeaps(_countof(heaps), heaps);
         mCommandList->SetGraphicsRootDescriptorTable(
             3, texHeap->GetGPUDescriptorHandleForHeapStart());
-    }
-    else
-    {
-        mCommandList->SetDescriptorHeaps(_countof(pDescriptorHeaps),
-                                         pDescriptorHeaps);
     }
 
     mCommandList->SetGraphicsRootConstantBufferView(
@@ -845,31 +1108,37 @@ void Renderer::setupCommands()
     mCommandList->SetGraphicsRootShaderResourceView(
         2, mPointLightBuffer->GetGPUVirtualAddress());
 
-    // Indicate that the back buffer will be used as a render target.
-    D3D12_RESOURCE_BARRIER renderTargetBarrier;
-    renderTargetBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    renderTargetBarrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-    renderTargetBarrier.Transition.pResource = mRenderTargets[mFrameIndex];
-    renderTargetBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-    renderTargetBarrier.Transition.StateAfter =
-        D3D12_RESOURCE_STATE_RENDER_TARGET;
-    renderTargetBarrier.Transition.Subresource =
-        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    // The scene renders into the HDR target; a tonemap pass resolves it to the back buffer.
+    if (mHdrState != D3D12_RESOURCE_STATE_RENDER_TARGET)
+    {
+        D3D12_RESOURCE_BARRIER toHdr = {};
+        toHdr.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toHdr.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        toHdr.Transition.pResource = mHdrTarget;
+        toHdr.Transition.StateBefore = mHdrState;
+        toHdr.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        toHdr.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        mCommandList->ResourceBarrier(1, &toHdr);
+        mHdrState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    }
 
-    mCommandList->ResourceBarrier(1, &renderTargetBarrier);
-
-    D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle(
+    D3D12_CPU_DESCRIPTOR_HANDLE hdrRtvHandle(
         mRtvHeap->GetCPUDescriptorHandleForHeapStart());
-    rtvHandle.ptr = rtvHandle.ptr + (mFrameIndex * mRtvDescriptorSize);
+    hdrRtvHandle.ptr += static_cast<SIZE_T>(backbufferCount) * mRtvDescriptorSize;
     D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle(
         mDsvHeap->GetCPUDescriptorHandleForHeapStart());
-    mCommandList->OMSetRenderTargets(1, &rtvHandle, FALSE, &dsvHandle);
+    mCommandList->OMSetRenderTargets(1, &hdrRtvHandle, FALSE, &dsvHandle);
 
-    // Record commands.
-    const float clearColor[] = {0.2f, 0.2f, 0.2f, 1.0f};
-    mCommandList->ClearRenderTargetView(rtvHandle, clearColor, 0, nullptr);
+    // Record commands (linear-space clear colour).
+    const float clearColor[] = {0.046f, 0.046f, 0.046f, 1.0f};
+    mCommandList->ClearRenderTargetView(hdrRtvHandle, clearColor, 0, nullptr);
     mCommandList->ClearDepthStencilView(dsvHandle, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+    // The sdkmesh was exported mirrored along Z (vertex positions came out as (x, y, -z)
+    // of the original PMX), which inverts the model's chirality and makes asymmetric
+    // texture regions (the skirt mask) land mirrored. Undo it in the model matrix;
+    // for a +-1 diagonal reflection the model matrix is also the correct normal matrix.
     const DirectX::XMMATRIX world =
+        DirectX::XMMatrixScaling(1.0f, 1.0f, -1.0f) *
         DirectX::XMMatrixTranslation(0.0f, mModel.GetYOffset(), 0.0f);
     const float cosP = cosf(mCamPitch);
     const DirectX::XMVECTOR pan = DirectX::XMLoadFloat3(&mCamPan);
@@ -901,6 +1170,7 @@ void Renderer::setupCommands()
 
     if (auto* model = mModel.Get())
     {
+        UINT materialSlot = 0;
         auto drawPart = [&](const DirectX::ModelMeshPart* part)
         {
             if (!part)
@@ -910,6 +1180,8 @@ void Renderer::setupCommands()
 
             DirectX::XMFLOAT4 materialColor(1.0f, 1.0f, 1.0f, 1.0f);
             DirectX::XMFLOAT4 materialSpecular(0.0f, 0.0f, 0.0f, 0.0f);
+            DirectX::XMFLOAT4 materialAmbient(0.0f, 0.0f, 0.0f, 0.0f);
+            DirectX::XMFLOAT4 materialEmissive(0.0f, 0.0f, 0.0f, 0.0f);
             if (part->materialIndex < model->materials.size())
             {
                 const auto& mat = model->materials[part->materialIndex];
@@ -917,24 +1189,114 @@ void Renderer::setupCommands()
                                                   mat.diffuseColor.z, mat.alphaValue);
                 materialSpecular = DirectX::XMFLOAT4(mat.specularColor.x, mat.specularColor.y,
                                                      mat.specularColor.z, mat.specularPower);
+                materialAmbient = DirectX::XMFLOAT4(mat.ambientColor.x, mat.ambientColor.y,
+                                                    mat.ambientColor.z, mat.alphaValue);
+                materialEmissive = DirectX::XMFLOAT4(mat.emissiveColor.x, mat.emissiveColor.y,
+                                                     mat.emissiveColor.z, mat.alphaValue);
             }
 
             mMaterialCB.color = materialColor;
             mMaterialCB.specular = materialSpecular;
-            D3D12_RANGE materialReadRange = {0, 0};
-            ThrowIfFailed(mMaterialBuffer->Map(
-                0, &materialReadRange,
-                reinterpret_cast<void**>(&mMappedMaterialBuffer)));
-            memcpy(mMappedMaterialBuffer, &mMaterialCB, sizeof(mMaterialCB));
-            mMaterialBuffer->Unmap(0, &materialReadRange);
+            mMaterialCB.ambient = materialAmbient;
+            mMaterialCB.emissive = materialEmissive;
+            mMaterialCB.toon = DirectX::XMFLOAT4(0.0f, 0.0f, 0.0f, 0.0f);
+            mMaterialCB.edgeColor = DirectX::XMFLOAT4(0.0f, 0.0f, 0.0f, 1.0f);
+            mMaterialCB.extra = DirectX::XMFLOAT4(0.0f, 0.0f, 0.0f, 0.0f);
+            // alphaValue < 1 marks the mask/cutout materials (the skirt layers).
+            mMaterialCB.extra.y = (materialColor.w < 1.0f) ? 1.0f : 0.0f;
 
-            if (auto* textureHeap = mModel.GetTextureHeap())
+            D3D12_GPU_DESCRIPTOR_HANDLE diffuseHandle = {};
+            if (auto* heap = mModel.GetTextureHeap())
             {
-                auto textureHandle = model->GetGpuTextureHandleForMaterialIndex(
-                    part->materialIndex, textureHeap, mCbvSrvDescriptorSize, 0);
-                if (textureHandle.ptr != 0)
+                diffuseHandle = model->GetGpuTextureHandleForMaterialIndex(
+                    part->materialIndex, heap, mCbvSrvDescriptorSize, 0);
+                if (part->materialIndex < model->materials.size())
                 {
-                    mCommandList->SetGraphicsRootDescriptorTable(3, textureHandle);
+                    const int texIndex = model->materials[part->materialIndex].diffuseTextureIndex;
+                    if (texIndex >= 0)
+                    {
+                        const D3D12_GPU_DESCRIPTOR_HANDLE aoHandle =
+                            mModel.GetAoHandleForTexture(static_cast<size_t>(texIndex));
+                        if (aoHandle.ptr != 0)
+                        {
+                            mMaterialCB.extra.x = 1.0f;
+                        }
+                    }
+                }
+            }
+
+            // z: 1 when a diffuse map is bound. The old per-pixel test treated fully
+            // transparent texels as if there were no texture, which made the skirt opaque.
+            mMaterialCB.extra.z = (diffuseHandle.ptr != 0) ? 1.0f : 0.0f;
+
+            const ToonMaterial* toonMat = mToonMaterials.FindByMaterialIndex(
+                static_cast<int>(part->materialIndex));
+            if (toonMat)
+            {
+                mMaterialCB.ambient = DirectX::XMFLOAT4(toonMat->ambient[0], toonMat->ambient[1],
+                                                        toonMat->ambient[2], materialAmbient.w);
+                mMaterialCB.toon = DirectX::XMFLOAT4(
+                    static_cast<float>(toonMat->toonType), static_cast<float>(toonMat->toonIndex),
+                    static_cast<float>(toonMat->sphereMode),
+                    toonMat->edgeEnabled ? toonMat->edgeSize : 0.0f);
+                mMaterialCB.edgeColor = DirectX::XMFLOAT4(toonMat->edgeColor[0], toonMat->edgeColor[1],
+                                                          toonMat->edgeColor[2], toonMat->edgeColor[3]);
+            }
+            if (materialSlot >= kMaterialSlotCount)
+            {
+                materialSlot = kMaterialSlotCount - 1;
+            }
+            memcpy(mMappedMaterialBuffer + static_cast<size_t>(materialSlot) * kMaterialSlotStride,
+                   &mMaterialCB, sizeof(mMaterialCB));
+            mCommandList->SetGraphicsRootConstantBufferView(
+                1, mMaterialBuffer->GetGPUVirtualAddress() +
+                       static_cast<UINT64>(materialSlot) * kMaterialSlotStride);
+            ++materialSlot;
+
+            // Bind this material's MMD sphere map (t1).
+            if (mModel.GetTextureHeap())
+            {
+                UINT sphereIndex = 0;
+                if (toonMat && !toonMat->sphereDds.empty())
+                {
+                    const auto it = mSphereTextureIndex.find(toonMat->sphereDds);
+                    if (it != mSphereTextureIndex.end())
+                    {
+                        sphereIndex = it->second;
+                    }
+                }
+                const D3D12_GPU_DESCRIPTOR_HANDLE sphereHandle =
+                    mModel.GetGpuTextureHandle(mSphereBaseIndex + sphereIndex);
+                if (sphereHandle.ptr != 0)
+                {
+                    mCommandList->SetGraphicsRootDescriptorTable(4, sphereHandle);
+                }
+            }
+
+            if (diffuseHandle.ptr != 0)
+            {
+                mCommandList->SetGraphicsRootDescriptorTable(3, diffuseHandle);
+            }
+
+            // Baked AO (t2). Bind a valid descriptor even when the material has none;
+            // the shader only samples it when mMaterialCB.extra.x is set.
+            {
+                D3D12_GPU_DESCRIPTOR_HANDLE aoHandle = {};
+                if (diffuseHandle.ptr != 0 && part->materialIndex < model->materials.size())
+                {
+                    const int texIndex = model->materials[part->materialIndex].diffuseTextureIndex;
+                    if (texIndex >= 0)
+                    {
+                        aoHandle = mModel.GetAoHandleForTexture(static_cast<size_t>(texIndex));
+                    }
+                }
+                if (aoHandle.ptr == 0)
+                {
+                    aoHandle = diffuseHandle;
+                }
+                if (aoHandle.ptr != 0)
+                {
+                    mCommandList->SetGraphicsRootDescriptorTable(5, aoHandle);
                 }
             }
 
@@ -985,11 +1347,56 @@ void Renderer::setupCommands()
                       return a.distanceSq > b.distanceSq;
                   });
 
+        // Mask materials: the shader clips the jagged mask edge, the transparent PSO
+        // alpha-blends the remaining translucent texels (no depth write, sorted back to front).
+        // Pass 1: depth only, so the transparent layers occlude correctly.
+        mCommandList->SetPipelineState(mDepthOnlyPipelineState);
+        for (const auto& item : alphaDrawItems)
+        {
+            drawPart(item.part);
+        }
+
+        // Pass 2: colour, alpha blended against the depth written above.
         mCommandList->SetPipelineState(mTransparentPipelineState);
         for (const auto& item : alphaDrawItems)
         {
             drawPart(item.part);
         }
+    }
+
+    // ---- Tonemap: HDR target -> back buffer ----
+    {
+        D3D12_RESOURCE_BARRIER hdrToSrv = {};
+        hdrToSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        hdrToSrv.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        hdrToSrv.Transition.pResource = mHdrTarget;
+        hdrToSrv.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        hdrToSrv.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        hdrToSrv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        mCommandList->ResourceBarrier(1, &hdrToSrv);
+        mHdrState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
+        D3D12_RESOURCE_BARRIER toBackBuffer = {};
+        toBackBuffer.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toBackBuffer.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        toBackBuffer.Transition.pResource = mRenderTargets[mFrameIndex];
+        toBackBuffer.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+        toBackBuffer.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        toBackBuffer.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        mCommandList->ResourceBarrier(1, &toBackBuffer);
+
+        D3D12_CPU_DESCRIPTOR_HANDLE backBufferRtv(
+            mRtvHeap->GetCPUDescriptorHandleForHeapStart());
+        backBufferRtv.ptr += static_cast<SIZE_T>(mFrameIndex) * mRtvDescriptorSize;
+        mCommandList->OMSetRenderTargets(1, &backBufferRtv, FALSE, nullptr);
+
+        mCommandList->SetPipelineState(mTonemapPipelineState);
+        mCommandList->SetGraphicsRootSignature(mTonemapRootSignature);
+        ID3D12DescriptorHeap* tonemapHeaps[] = {mTonemapHeap};
+        mCommandList->SetDescriptorHeaps(_countof(tonemapHeaps), tonemapHeaps);
+        mCommandList->SetGraphicsRootDescriptorTable(
+            0, mTonemapHeap->GetGPUDescriptorHandleForHeapStart());
+        mCommandList->DrawInstanced(3, 1, 0, 0);
     }
 
     // Indicate that the back buffer will now be used to present.

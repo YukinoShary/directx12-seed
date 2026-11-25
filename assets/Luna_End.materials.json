@@ -1,0 +1,882 @@
+{
+  "version": 1,
+  "source": {
+    "pmx": "露娜_终焉_罪妄月华.pmx",
+    "sdkmesh": "Luna_End.sdkmesh",
+    "generator": "pmx2sdkmesh_materials.py"
+  },
+  "note": "sdkmesh v1 的材质块只存 diffuse/specular/specularPower/ambient/emissive；toon、球面贴图、描边、双面标志等 PMX 参数保存在本文件，渲染时用 subsetIndex 或 materialIndex 与 sdkmesh 的 subset 对齐。",
+  "toonBuiltinNote": "type=internal 的 toon 使用 MMD 自带 toon01..toon10 贴图，模型目录中并不存在，需要自行提供（或改用渐变 ramp）。",
+  "toonBuiltinUsed": [
+    "toon03.bmp",
+    "toon04.bmp",
+    "toon06.bmp"
+  ],
+  "materialCount": 24,
+  "materials": [
+    {
+      "materialIndex": 1,
+      "subsetIndex": 0,
+      "name": "皮肤2",
+      "diffuseTexture": "R4LunaMd019281Body.dds",
+      "pmxDiffuseTexture": "R4LunaMd019281Body.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "texture",
+        "index": 2,
+        "file": "sink2.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "add",
+        "modeId": 2,
+        "file": "sink22.png",
+        "dds": "sink22.dds"
+      },
+      "edge": {
+        "color": [0.717647, 0.333333, 0.576471, 1.0],
+        "size": 0.5
+      },
+      "flags": {
+        "raw": 31,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": true
+      },
+      "indexCount": 11550
+    },
+    {
+      "materialIndex": 2,
+      "subsetIndex": 1,
+      "name": "衣服",
+      "diffuseTexture": "R4LunaMd019281Cloth.dds",
+      "pmxDiffuseTexture": "R4LunaMd019281Cloth.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "internal",
+        "index": 3,
+        "file": "toon03.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "add",
+        "modeId": 2,
+        "file": "sinnk.png",
+        "dds": "sinnk.dds"
+      },
+      "edge": {
+        "color": [0.0, 0.0, 0.0, 1.0],
+        "size": 0.5
+      },
+      "flags": {
+        "raw": 31,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": true
+      },
+      "indexCount": 15303
+    },
+    {
+      "materialIndex": 3,
+      "subsetIndex": 2,
+      "name": "下半身",
+      "diffuseTexture": "R4LunaMd019281Down.dds",
+      "pmxDiffuseTexture": "R4LunaMd019281Down.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "internal",
+        "index": 3,
+        "file": "toon03.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "add",
+        "modeId": 2,
+        "file": "sinnk.png",
+        "dds": "sinnk.dds"
+      },
+      "edge": {
+        "color": [0.0, 0.0, 0.0, 1.0],
+        "size": 0.5
+      },
+      "flags": {
+        "raw": 31,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": true
+      },
+      "indexCount": 5682
+    },
+    {
+      "materialIndex": 4,
+      "subsetIndex": 3,
+      "name": "头饰",
+      "diffuseTexture": "R4LunaMd019281Down.dds",
+      "pmxDiffuseTexture": "R4LunaMd019281Down.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "internal",
+        "index": 3,
+        "file": "toon03.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "add",
+        "modeId": 2,
+        "file": "m.png",
+        "dds": "m.dds"
+      },
+      "edge": {
+        "color": [0.0, 0.0, 0.0, 1.0],
+        "size": 0.5
+      },
+      "flags": {
+        "raw": 31,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": true
+      },
+      "indexCount": 7371
+    },
+    {
+      "materialIndex": 5,
+      "subsetIndex": 4,
+      "name": "发带",
+      "diffuseTexture": "R4LunaMd019281Down.dds",
+      "pmxDiffuseTexture": "R4LunaMd019281Down.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "internal",
+        "index": 3,
+        "file": "toon03.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "add",
+        "modeId": 2,
+        "file": "sinnk.png",
+        "dds": "sinnk.dds"
+      },
+      "edge": {
+        "color": [0.0, 0.0, 0.0, 1.0],
+        "size": 0.5
+      },
+      "flags": {
+        "raw": 31,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": true
+      },
+      "indexCount": 912
+    },
+    {
+      "materialIndex": 6,
+      "subsetIndex": 5,
+      "name": "眼睛",
+      "diffuseTexture": "R4LunaMd019281Eyes.dds",
+      "pmxDiffuseTexture": "R4LunaMd019281Eyes.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "internal",
+        "index": 6,
+        "file": "toon06.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "none",
+        "modeId": 0,
+        "file": "",
+        "dds": ""
+      },
+      "edge": {
+        "color": [0.0, 0.0, 0.0, 0.5],
+        "size": 1.0
+      },
+      "flags": {
+        "raw": 15,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": false
+      },
+      "indexCount": 576
+    },
+    {
+      "materialIndex": 7,
+      "subsetIndex": 6,
+      "name": "星",
+      "diffuseTexture": "starby1010Ã¦ÂµÂ£.dds",
+      "pmxDiffuseTexture": "starby1010浣.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "internal",
+        "index": 6,
+        "file": "toon06.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "none",
+        "modeId": 0,
+        "file": "",
+        "dds": ""
+      },
+      "edge": {
+        "color": [0.0, 0.0, 0.0, 0.5],
+        "size": 1.0
+      },
+      "flags": {
+        "raw": 15,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": false
+      },
+      "indexCount": 576
+    },
+    {
+      "materialIndex": 8,
+      "subsetIndex": 7,
+      "name": "heart",
+      "diffuseTexture": "heartby1010Ã¦ÂµÂ£.dds",
+      "pmxDiffuseTexture": "heartby1010浣.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "internal",
+        "index": 6,
+        "file": "toon06.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "none",
+        "modeId": 0,
+        "file": "",
+        "dds": ""
+      },
+      "edge": {
+        "color": [0.0, 0.0, 0.0, 0.5],
+        "size": 1.0
+      },
+      "flags": {
+        "raw": 15,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": false
+      },
+      "indexCount": 576
+    },
+    {
+      "materialIndex": 9,
+      "subsetIndex": 8,
+      "name": "hi",
+      "diffuseTexture": "R4LunaMd019281Eyes.dds",
+      "pmxDiffuseTexture": "R4LunaMd019281Eyes.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "internal",
+        "index": 6,
+        "file": "toon06.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "none",
+        "modeId": 0,
+        "file": "",
+        "dds": ""
+      },
+      "edge": {
+        "color": [0.0, 0.0, 0.0, 0.5],
+        "size": 1.0
+      },
+      "flags": {
+        "raw": 15,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": false
+      },
+      "indexCount": 72
+    },
+    {
+      "materialIndex": 10,
+      "subsetIndex": 9,
+      "name": "眉口",
+      "diffuseTexture": "R4LunaMd019281Face.dds",
+      "pmxDiffuseTexture": "R4LunaMd019281Face.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "internal",
+        "index": 6,
+        "file": "toon06.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "none",
+        "modeId": 0,
+        "file": "",
+        "dds": ""
+      },
+      "edge": {
+        "color": [0.0, 0.0, 0.0, 0.5],
+        "size": 1.0
+      },
+      "flags": {
+        "raw": 15,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": false
+      },
+      "indexCount": 1722
+    },
+    {
+      "materialIndex": 11,
+      "subsetIndex": 10,
+      "name": "she",
+      "diffuseTexture": "R4LunaMd019281Face.dds",
+      "pmxDiffuseTexture": "R4LunaMd019281Face.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "internal",
+        "index": 6,
+        "file": "toon06.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "none",
+        "modeId": 0,
+        "file": "",
+        "dds": ""
+      },
+      "edge": {
+        "color": [0.0, 0.0, 0.0, 0.5],
+        "size": 1.0
+      },
+      "flags": {
+        "raw": 15,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": false
+      },
+      "indexCount": 534
+    },
+    {
+      "materialIndex": 12,
+      "subsetIndex": 11,
+      "name": "睫毛",
+      "diffuseTexture": "R4LunaMd019281Face.dds",
+      "pmxDiffuseTexture": "R4LunaMd019281Face.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "internal",
+        "index": 6,
+        "file": "toon06.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "none",
+        "modeId": 0,
+        "file": "",
+        "dds": ""
+      },
+      "edge": {
+        "color": [0.0, 0.0, 0.0, 0.5],
+        "size": 1.0
+      },
+      "flags": {
+        "raw": 15,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": false
+      },
+      "indexCount": 1278
+    },
+    {
+      "materialIndex": 13,
+      "subsetIndex": 12,
+      "name": "白",
+      "diffuseTexture": "R4LunaMd019281Face.dds",
+      "pmxDiffuseTexture": "R4LunaMd019281Face.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "internal",
+        "index": 6,
+        "file": "toon06.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "none",
+        "modeId": 0,
+        "file": "",
+        "dds": ""
+      },
+      "edge": {
+        "color": [0.0, 0.0, 0.0, 0.5],
+        "size": 1.0
+      },
+      "flags": {
+        "raw": 15,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": false
+      },
+      "indexCount": 372
+    },
+    {
+      "materialIndex": 14,
+      "subsetIndex": 13,
+      "name": "後",
+      "diffuseTexture": "R4LunaMd019281Face.dds",
+      "pmxDiffuseTexture": "R4LunaMd019281Face.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "internal",
+        "index": 3,
+        "file": "toon03.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "add",
+        "modeId": 2,
+        "file": "sink22.png",
+        "dds": "sink22.dds"
+      },
+      "edge": {
+        "color": [0.717647, 0.333333, 0.576471, 1.0],
+        "size": 0.5
+      },
+      "flags": {
+        "raw": 31,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": true
+      },
+      "indexCount": 456
+    },
+    {
+      "materialIndex": 15,
+      "subsetIndex": 14,
+      "name": "脸",
+      "diffuseTexture": "R4LunaMd019281Face.dds",
+      "pmxDiffuseTexture": "R4LunaMd019281Face.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "texture",
+        "index": 11,
+        "file": "skin.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "add",
+        "modeId": 2,
+        "file": "sink22.png",
+        "dds": "sink22.dds"
+      },
+      "edge": {
+        "color": [0.717647, 0.333333, 0.576471, 1.0],
+        "size": 0.5
+      },
+      "flags": {
+        "raw": 31,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": true
+      },
+      "indexCount": 2928
+    },
+    {
+      "materialIndex": 16,
+      "subsetIndex": 15,
+      "name": "emo",
+      "diffuseTexture": "yan.dds",
+      "pmxDiffuseTexture": "yan.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "internal",
+        "index": 6,
+        "file": "toon06.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "none",
+        "modeId": 0,
+        "file": "",
+        "dds": ""
+      },
+      "edge": {
+        "color": [0.0, 0.0, 0.0, 0.5],
+        "size": 1.0
+      },
+      "flags": {
+        "raw": 15,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": false
+      },
+      "indexCount": 1152
+    },
+    {
+      "materialIndex": 17,
+      "subsetIndex": 16,
+      "name": "前发",
+      "diffuseTexture": "R4LunaMd019281Hair01.dds",
+      "pmxDiffuseTexture": "R4LunaMd019281Hair01.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "internal",
+        "index": 3,
+        "file": "toon03.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "add",
+        "modeId": 2,
+        "file": "hair spa.png",
+        "dds": "hair spa.dds"
+      },
+      "edge": {
+        "color": [0.0, 0.0, 0.0, 1.0],
+        "size": 0.2
+      },
+      "flags": {
+        "raw": 31,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": true
+      },
+      "indexCount": 10359
+    },
+    {
+      "materialIndex": 18,
+      "subsetIndex": 17,
+      "name": "后发",
+      "diffuseTexture": "R4LunaMd019281Hair02.dds",
+      "pmxDiffuseTexture": "R4LunaMd019281Hair02.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "internal",
+        "index": 3,
+        "file": "toon03.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "add",
+        "modeId": 2,
+        "file": "hair spa.png",
+        "dds": "hair spa.dds"
+      },
+      "edge": {
+        "color": [0.0, 0.0, 0.0, 1.0],
+        "size": 0.5
+      },
+      "flags": {
+        "raw": 31,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": true
+      },
+      "indexCount": 12354
+    },
+    {
+      "materialIndex": 19,
+      "subsetIndex": 18,
+      "name": "袜子",
+      "diffuseTexture": "R4LunaMd019281Sock.dds",
+      "pmxDiffuseTexture": "R4LunaMd019281Sock.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "internal",
+        "index": 3,
+        "file": "toon03.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "add",
+        "modeId": 2,
+        "file": "sinnk.png",
+        "dds": "sinnk.dds"
+      },
+      "edge": {
+        "color": [0.0, 0.0, 0.0, 1.0],
+        "size": 0.5
+      },
+      "flags": {
+        "raw": 31,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": true
+      },
+      "indexCount": 882
+    },
+    {
+      "materialIndex": 20,
+      "subsetIndex": 19,
+      "name": "皮肤",
+      "diffuseTexture": "R4LunaMd019281Alpha01.dds",
+      "pmxDiffuseTexture": "R4LunaMd019281Alpha01.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "internal",
+        "index": 3,
+        "file": "toon03.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "add",
+        "modeId": 2,
+        "file": "sinnk.png",
+        "dds": "sinnk.dds"
+      },
+      "edge": {
+        "color": [0.0, 0.0, 0.0, 1.0],
+        "size": 0.5
+      },
+      "flags": {
+        "raw": 15,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": false
+      },
+      "indexCount": 2850
+    },
+    {
+      "materialIndex": 21,
+      "subsetIndex": 20,
+      "name": "裙子透",
+      "diffuseTexture": "R4LunaMd019281Alpha02.dds",
+      "pmxDiffuseTexture": "R4LunaMd019281Alpha02.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "internal",
+        "index": 3,
+        "file": "toon03.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "add",
+        "modeId": 2,
+        "file": "sinnk.png",
+        "dds": "sinnk.dds"
+      },
+      "edge": {
+        "color": [0.0, 0.0, 0.0, 1.0],
+        "size": 0.0
+      },
+      "flags": {
+        "raw": 15,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": false
+      },
+      "indexCount": 1122
+    },
+    {
+      "materialIndex": 22,
+      "subsetIndex": 21,
+      "name": "武器",
+      "diffuseTexture": "R4LunaMd019281Weapon.dds",
+      "pmxDiffuseTexture": "R4LunaMd019281Weapon.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "internal",
+        "index": 3,
+        "file": "toon03.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "add",
+        "modeId": 2,
+        "file": "m.png",
+        "dds": "m.dds"
+      },
+      "edge": {
+        "color": [0.0, 0.0, 0.0, 1.0],
+        "size": 0.5
+      },
+      "flags": {
+        "raw": 31,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": true
+      },
+      "indexCount": 9828
+    },
+    {
+      "materialIndex": 23,
+      "subsetIndex": 22,
+      "name": "翅膀",
+      "diffuseTexture": "E3WingMd040011.dds",
+      "pmxDiffuseTexture": "E3WingMd040011.png",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 1.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "internal",
+        "index": 3,
+        "file": "toon03.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "add",
+        "modeId": 2,
+        "file": "m.png",
+        "dds": "m.dds"
+      },
+      "edge": {
+        "color": [0.0, 0.0, 0.0, 1.0],
+        "size": 0.5
+      },
+      "flags": {
+        "raw": 31,
+        "doubleSided": true,
+        "groundShadow": true,
+        "selfShadow": true,
+        "selfShadowMap": true,
+        "edge": true
+      },
+      "indexCount": 20178
+    },
+    {
+      "materialIndex": 24,
+      "subsetIndex": 23,
+      "name": "Cheek",
+      "diffuseTexture": "cheek_00.dds",
+      "pmxDiffuseTexture": "cheek_00.tga",
+      "diffuse": [1.0, 1.0, 1.0, 1.0],
+      "specular": [0.0, 0.0, 0.0],
+      "specularPower": 0.0,
+      "ambient": [0.501961, 0.501961, 0.501961],
+      "toon": {
+        "type": "internal",
+        "index": 4,
+        "file": "toon04.bmp",
+        "dds": ""
+      },
+      "sphere": {
+        "mode": "none",
+        "modeId": 0,
+        "file": "",
+        "dds": ""
+      },
+      "edge": {
+        "color": [0.0, 0.0, 0.0, 1.0],
+        "size": 0.6
+      },
+      "flags": {
+        "raw": 10,
+        "doubleSided": false,
+        "groundShadow": true,
+        "selfShadow": false,
+        "selfShadowMap": true,
+        "edge": false
+      },
+      "indexCount": 180
+    }
+  ]
+}

@@ -3,6 +3,7 @@
 #include "CrossWindow/CrossWindow.h"
 #include "CrossWindow/Graphics.h"
 #include "SdkMeshModel.h"
+#include "ToonMaterials.h"
 
 #include <DirectXMath.h>
 
@@ -10,6 +11,8 @@
 #include <chrono>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <string>
 #include <vector>
 
 #include <direct.h>
@@ -94,6 +97,7 @@ class Renderer
     void setupSwapchain(unsigned width, unsigned height);
 
     SdkMeshModel mModel;
+    ToonMaterialSet mToonMaterials;
 
     std::chrono::time_point<std::chrono::steady_clock> tStart, tEnd;
     float mElapsedTime = 0.0f;
@@ -117,7 +121,18 @@ class Renderer
     {
         DirectX::XMFLOAT4 color;
         DirectX::XMFLOAT4 specular;
+        DirectX::XMFLOAT4 ambient;
+        DirectX::XMFLOAT4 emissive;
+        // x: toon type (0 none/1 texture/2 internal), y: toon index,
+        // z: sphere mode, w: edge size (0 = no edge)
+        DirectX::XMFLOAT4 toon;
+        DirectX::XMFLOAT4 edgeColor;
+        // x: 1 when a baked AO map is bound to t2
+        DirectX::XMFLOAT4 extra;
     } mMaterialCB;
+
+    static constexpr UINT kMaterialSlotCount = 512;
+    static constexpr UINT kMaterialSlotStride = (sizeof(mMaterialCB) + 255) & ~255u;
 
     static const UINT backbufferCount = 2;
 
@@ -152,6 +167,8 @@ class Renderer
     ID3D12Resource* mMaterialBuffer;
     ID3D12Resource* mPointLightBuffer;
     ID3D12DescriptorHeap* mUniformBufferHeap;
+    UINT mSphereBaseIndex;
+    std::map<std::string, UINT> mSphereTextureIndex;
     UINT8* mMappedUniformBuffer;
     UINT8* mMappedMaterialBuffer;
     UINT mCbvSrvDescriptorSize;
@@ -161,6 +178,14 @@ class Renderer
     ID3D12RootSignature* mRootSignature;
     ID3D12PipelineState* mPipelineState;
     ID3D12PipelineState* mTransparentPipelineState;
+    ID3D12PipelineState* mDepthOnlyPipelineState;
+
+    // M0: linear-space HDR scene target + tonemap resolve.
+    ID3D12Resource* mHdrTarget;
+    D3D12_RESOURCE_STATES mHdrState;
+    ID3D12DescriptorHeap* mTonemapHeap;
+    ID3D12RootSignature* mTonemapRootSignature;
+    ID3D12PipelineState* mTonemapPipelineState;
 
     // Sync
     UINT mFrameIndex;
