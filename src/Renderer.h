@@ -2,6 +2,7 @@
 
 #include "CrossWindow/CrossWindow.h"
 #include "CrossWindow/Graphics.h"
+#include "RaytracingAS.h"
 #include "SdkMeshModel.h"
 #include "ToonMaterials.h"
 
@@ -97,6 +98,7 @@ class Renderer
     void setupSwapchain(unsigned width, unsigned height);
 
     SdkMeshModel mModel;
+    BottomLevelAS mBlas;
     ToonMaterialSet mToonMaterials;
 
     std::chrono::time_point<std::chrono::steady_clock> tStart, tEnd;
@@ -186,6 +188,49 @@ class Renderer
     ID3D12DescriptorHeap* mTonemapHeap;
     ID3D12RootSignature* mTonemapRootSignature;
     ID3D12PipelineState* mTonemapPipelineState;
+
+    // Ray tracing capability probe (stage 0: detection only).
+    // Resolved once after the device and command list exist. Every RT code path is
+    // gated on mRaytracingSupported so the app keeps running on non-DXR hardware.
+    void queryRaytracingSupport();
+    void buildAccelerationStructures();
+
+    // Stage 3: ray tracing pipeline (TLAS + debug dispatch).
+    struct RTCameraConstants
+    {
+        DirectX::XMFLOAT4 position;
+        DirectX::XMFLOAT4 right;
+        DirectX::XMFLOAT4 up;
+        DirectX::XMFLOAT4 forward;
+        DirectX::XMFLOAT4 params;   // x: tan(fovX/2), y: tan(fovY/2)
+    };
+
+    void createRaytracingPipeline();
+    void releaseRaytracingPipeline();
+    void dispatchRaytracingDebug();
+
+    TopLevelAS mTlas;
+    bool mRtPipelineReady;
+    bool mRtTlasSrvPending;
+    ID3D12RootSignature* mRtRootSignature;
+    ID3D12StateObject* mRtStateObject;
+    ID3D12StateObjectProperties* mRtStateObjectProps;
+    ID3D12Resource* mRtSbtBuffer;
+    ID3D12Resource* mRtConstantBuffer;
+    RTCameraConstants* mRtMappedConstants;
+    ID3D12Resource* mRtOutputTexture;
+    D3D12_RESOURCE_STATES mRtOutputState;
+    ID3D12DescriptorHeap* mRtHeap;
+    ID3D12PipelineState* mRtBlitPipelineState;
+    D3D12_GPU_VIRTUAL_ADDRESS mRtRayGenAddress;
+    D3D12_GPU_VIRTUAL_ADDRESS mRtMissAddress;
+    D3D12_GPU_VIRTUAL_ADDRESS mRtHitGroupAddress;
+    RTCameraConstants mRtCamera;
+
+    ID3D12Device5* mDevice5;                   // null when the device cannot do DXR
+    ID3D12GraphicsCommandList4* mCommandList4; // null when the list cannot be upgraded
+    D3D12_RAYTRACING_TIER mRaytracingTier;
+    bool mRaytracingSupported;
 
     // Sync
     UINT mFrameIndex;

@@ -57,6 +57,28 @@ Renderer::Renderer(xwin::Window& window)
     mTonemapRootSignature = nullptr;
     mTonemapPipelineState = nullptr;
 
+    // Ray tracing probe (stage 0)
+    mDevice5 = nullptr;
+    mCommandList4 = nullptr;
+    mRaytracingTier = D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
+    mRaytracingSupported = false;
+
+    // Stage 3: ray tracing pipeline
+    mRtPipelineReady = false;
+    mRtTlasSrvPending = false;
+    mRtRootSignature = nullptr;
+    mRtStateObject = nullptr;
+    mRtStateObjectProps = nullptr;
+    mRtSbtBuffer = nullptr;
+    mRtConstantBuffer = nullptr;
+    mRtMappedConstants = nullptr;
+    mRtOutputTexture = nullptr;
+    mRtOutputState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    mRtHeap = nullptr;
+    mRtBlitPipelineState = nullptr;
+    mRtRayGenAddress = 0;
+    mRtMissAddress = 0;
+    mRtHitGroupAddress = 0;
     // Current Frame
     mRtvHeap = nullptr;
     mDsvHeap = nullptr;
@@ -195,6 +217,12 @@ void Renderer::destroyAPI()
         mCommandQueue = nullptr;
     }
 
+    if (mDevice5)
+    {
+        mDevice5->Release();
+        mDevice5 = nullptr;
+    }
+
     if (mDevice)
     {
         mDevice->Release();
@@ -328,6 +356,62 @@ void Renderer::initFrameBuffer()
             mHdrTarget, &hdrSrvDesc,
             mTonemapHeap->GetCPUDescriptorHandleForHeapStart());
 
+        // ---- Ray tracing stage 3: debug output texture + descriptor heap ----
+        {
+            D3D12_RESOURCE_DESC outputDesc = {};
+            outputDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            outputDesc.Width = mWidth;
+            outputDesc.Height = mHeight;
+            outputDesc.DepthOrArraySize = 1;
+            outputDesc.MipLevels = 1;
+            outputDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            outputDesc.SampleDesc.Count = 1;
+            outputDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            outputDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+            D3D12_HEAP_PROPERTIES outputHeap = {};
+            outputHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+            if (SUCCEEDED(mDevice->CreateCommittedResource(&outputHeap, D3D12_HEAP_FLAG_NONE,
+                &outputDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                IID_PPV_ARGS(&mRtOutputTexture))))
+            {
+                mRtOutputState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
+                D3D12_DESCRIPTOR_HEAP_DESC rtHeapDesc = {};
+                rtHeapDesc.NumDescriptors = 3;   // 0: TLAS, 1: output UAV, 2: output SRV
+                rtHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+                rtHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+                ThrowIfFailed(mDevice->CreateDescriptorHeap(&rtHeapDesc,
+                                                            IID_PPV_ARGS(&mRtHeap)));
+
+                D3D12_CPU_DESCRIPTOR_HANDLE descriptors(
+                    mRtHeap->GetCPUDescriptorHandleForHeapStart()); 
+
+                // mCbvSrvDescriptorSize is only assigned later in initializeResources, so
+                // it is still zero/garbage here -- query the increment directly.
+                const UINT descriptorIncrement = mDevice->GetDescriptorHandleIncrementSize(
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+                D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
+                uavDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                D3D12_CPU_DESCRIPTOR_HANDLE uavHandle = descriptors;
+                uavHandle.ptr += static_cast<SIZE_T>(1) * descriptorIncrement;
+                mDevice->CreateUnorderedAccessView(mRtOutputTexture, nullptr, &uavDesc, uavHandle);
+
+                D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc2 = {};
+                srvDesc2.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                srvDesc2.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                srvDesc2.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                srvDesc2.Texture2D.MipLevels = 1;
+                D3D12_CPU_DESCRIPTOR_HANDLE srvHandle = descriptors;
+                srvHandle.ptr += static_cast<SIZE_T>(2) * descriptorIncrement;
+                mDevice->CreateShaderResourceView(mRtOutputTexture, &srvDesc2, srvHandle);
+
+                mRtTlasSrvPending = true;
+            }
+        }
         D3D12_RESOURCE_DESC depthDesc = {};
         depthDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         depthDesc.Alignment = 0;
@@ -402,6 +486,16 @@ void Renderer::destroyFrameBuffer()
     {
         mHdrTarget->Release();
         mHdrTarget = nullptr;
+    }
+    if (mRtHeap)
+    {
+        mRtHeap->Release();
+        mRtHeap = nullptr;
+    }
+    if (mRtOutputTexture)
+    {
+        mRtOutputTexture->Release();
+        mRtOutputTexture = nullptr;
     }
 }
 
@@ -1021,6 +1115,9 @@ void Renderer::initializeResources()
 
     createCommands();
 
+    queryRaytracingSupport();
+    buildAccelerationStructures();
+    createRaytracingPipeline();
     // Command lists are created in the recording state, but there is nothing
     // to record yet. The main loop expects it to be closed, so close it now.
     ThrowIfFailed(mCommandList->Close());
@@ -1058,6 +1155,7 @@ void Renderer::initializeResources()
 
 void Renderer::destroyResources()
 {
+    releaseRaytracingPipeline();
     // Sync
     CloseHandle(mFenceEvent);
 
@@ -1070,6 +1168,117 @@ void Renderer::createCommands()
                                              mCommandAllocator, mPipelineState,
                                              IID_PPV_ARGS(&mCommandList)));
     mCommandList->SetName(L"Hello Triangle Command List");
+}
+
+void Renderer::queryRaytracingSupport()
+{
+    printf("\n=== Ray tracing capability probe (stage 0) ===\n");
+
+    // This machine exposes both an integrated and a discrete adapter, so record which
+    // one the device actually landed on: real-time ray tracing needs the discrete one.
+    DXGI_ADAPTER_DESC1 adapterDesc = {};
+    if (mAdapter != nullptr && SUCCEEDED(mAdapter->GetDesc1(&adapterDesc)))
+    {
+        printf("[RT] adapter         : %ls (vendor 0x%04X, device 0x%04X)\n",
+               adapterDesc.Description, adapterDesc.VendorId, adapterDesc.DeviceId);
+    }
+
+    // 1) The DXR entry points live on ID3D12Device5.
+    HRESULT hr = mDevice->QueryInterface(IID_PPV_ARGS(&mDevice5));
+    if (FAILED(hr))
+    {
+        mDevice5 = nullptr;
+        mRaytracingTier = D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
+        mRaytracingSupported = false;
+        printf("[RT] ID3D12Device5   : unavailable (hr=0x%08X)\n",
+               static_cast<unsigned int>(hr));
+        printf("[RT] -> ray tracing DISABLED, falling back to rasterization\n");
+        return;
+    }
+
+    // 2) Hardware tier: 1_0 or 1_1 is required.
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 options5 = {};
+    hr = mDevice5->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options5,
+                                       sizeof(options5));
+    if (FAILED(hr))
+    {
+        options5.RaytracingTier = D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
+    }
+    mRaytracingTier = options5.RaytracingTier;
+
+    // Ordered descending so a tier newer than the SDK knows still reads sensibly.
+    const char* tierName = "NOT_SUPPORTED";
+    if (mRaytracingTier >= D3D12_RAYTRACING_TIER_1_2)
+    {
+        tierName = "1.2";
+    }
+    else if (mRaytracingTier >= D3D12_RAYTRACING_TIER_1_1)
+    {
+        tierName = "1.1";
+    }
+    else if (mRaytracingTier >= D3D12_RAYTRACING_TIER_1_0)
+    {
+        tierName = "1.0";
+    }
+
+    // 3) Acceleration structure builds need a command list that can reach v4
+    //    (BuildRaytracingAccelerationStructure / SetPipelineState1 / DispatchRays).
+    hr = mCommandList->QueryInterface(IID_PPV_ARGS(&mCommandList4));
+    if (FAILED(hr))
+    {
+        mCommandList4 = nullptr;
+    }
+
+    mRaytracingSupported =
+        (mRaytracingTier >= D3D12_RAYTRACING_TIER_1_0) && (mCommandList4 != nullptr);
+
+    printf("[RT] raytracing tier : %s\n", tierName);
+    printf("[RT] command list v4 : %s\n",
+           mCommandList4 != nullptr ? "available" : "unavailable");
+    printf("[RT] -> ray tracing %s\n",
+           mRaytracingSupported ? "ENABLED" : "DISABLED, falling back to rasterization");
+}
+
+void Renderer::buildAccelerationStructures()
+{
+    if (!mRaytracingSupported)
+    {
+        printf("[RT] acceleration structures skipped (ray tracing unavailable)\n");
+        return;
+    }
+
+    const std::vector<SdkMeshModel::SubsetGeometry>& subsets = mModel.GetSubsetGeometries();
+    printf("[RT] building BLAS from %zu subset(s)...\n", subsets.size());
+
+    if (!mBlas.Build(mDevice5, mCommandQueue, subsets))
+    {
+        printf("[RT] BLAS build FAILED, ray tracing stays disabled\n");
+        mRaytracingSupported = false;
+        return;
+    }
+
+    printf("[RT] BLAS ready: %u geometries, %.2f MB (scratch %.2f MB)\n",
+           mBlas.GetGeometryCount(),
+           static_cast<double>(mBlas.GetSizeBytes()) / (1024.0 * 1024.0),
+           static_cast<double>(mBlas.GetScratchBytes()) / (1024.0 * 1024.0));
+
+    // The TLAS instance transform has to match the rasterizer, including the Z mirror.
+    {
+        const DirectX::XMMATRIX world =
+            DirectX::XMMatrixScaling(1.0f, 1.0f, -1.0f) *
+            DirectX::XMMatrixTranslation(0.0f, mModel.GetYOffset(), 0.0f);
+        DirectX::XMFLOAT4X4 worldF;
+        DirectX::XMStoreFloat4x4(&worldF, world);
+
+        if (!mTlas.Build(mDevice5, mCommandQueue, mBlas.GetGpuAddress(), worldF))
+        {
+            printf("[RT] TLAS build FAILED, ray tracing stays disabled\n");
+            mRaytracingSupported = false;
+            return;
+        }
+    printf("[RT] TLAS ready: 1 instance, %.3f MB\n",
+               static_cast<double>(mTlas.GetSizeBytes()) / (1024.0 * 1024.0));
+    }
 }
 
 void Renderer::setupCommands()
@@ -1156,6 +1365,21 @@ void Renderer::setupCommands()
         DirectX::XMConvertToRadians(45.0f),
         static_cast<float>(mWidth) / static_cast<float>(mHeight), 0.01f,
         1024.0f);
+    // Camera basis for the ray generation shader (same view matrix as the rasterizer).
+    {
+        DirectX::XMFLOAT4X4 viewF;
+        DirectX::XMStoreFloat4x4(&viewF, view);
+        DirectX::XMFLOAT4 eye;
+        DirectX::XMStoreFloat4(&eye, cameraPositionWS);
+        mRtCamera.position = eye;
+        mRtCamera.right = {viewF._11, viewF._12, viewF._13, 0.0f};
+        mRtCamera.up = {viewF._21, viewF._22, viewF._23, 0.0f};
+        mRtCamera.forward = {viewF._31, viewF._32, viewF._33, 0.0f};
+        const float tanHalfFovY = tanf(DirectX::XMConvertToRadians(45.0f) * 0.5f);
+        const float aspect = static_cast<float>(mWidth) / static_cast<float>(mHeight);
+        mRtCamera.params = {tanHalfFovY * aspect, tanHalfFovY, 0.0f, 0.0f};
+    }
+
     DirectX::XMStoreFloat4x4(&uboVS.modelMatrix, world);
     DirectX::XMStoreFloat4x4(&uboVS.viewMatrix, view);
     DirectX::XMStoreFloat4x4(&uboVS.projectionMatrix, projection);
@@ -1364,6 +1588,12 @@ void Renderer::setupCommands()
         }
     }
 
+    // ---- Ray tracing debug pass (stage 3) ----
+    if (mRtPipelineReady)
+    {
+        dispatchRaytracingDebug();
+    }
+
     // ---- Tonemap: HDR target -> back buffer ----
     {
         D3D12_RESOURCE_BARRIER hdrToSrv = {};
@@ -1437,6 +1667,12 @@ void Renderer::destroyCommands()
 
         mCommandList->Release();
         mCommandList = nullptr;
+    }
+
+    if (mCommandList4)
+    {
+        mCommandList4->Release();
+        mCommandList4 = nullptr;
     }
 }
 

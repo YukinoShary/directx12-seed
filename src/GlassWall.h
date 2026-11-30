@@ -5,6 +5,12 @@
 #include <cstdint>
 #include <vector>
 
+// std::clamp is C++17 and this project builds as C++14, so use a local helper.
+inline float ClampUnit(float value)
+{
+	return (value < 0.0f) ? 0.0f : ((value > 1.0f) ? 1.0f : value);
+}
+
 // 玻璃墙：以原点为中心的长方体，宽(X) x 高(Y) x 厚(Z)。
 // 透光率直接作为材质 alpha（0 = 不透光，1 = 完全透明）。
 class GlassWall
@@ -22,7 +28,7 @@ public:
 	float GetWidth() const { return m_width; }
 	float GetThickness() const { return m_thickness; }
 	float GetTransmittance() const { return m_transmittance; }
-	void SetTransmittance(float transmittance) { m_transmittance = std::clamp(transmittance, 0.0f, 1.0f); }
+	void SetTransmittance(float transmittance) { m_transmittance = ClampUnit(transmittance); }
 
 	// 提供给 shader 材质常量缓冲的颜色，alpha = 透光率
 	DirectX::XMFLOAT4 GetMaterialColor() const

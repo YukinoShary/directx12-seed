@@ -568,6 +568,86 @@ bool SdkMeshModel::LoadFromFile(ID3D12Device* device, ID3D12CommandQueue* comman
 			}
 			auto uploadFinished = resourceUpload.End(commandQueue);
 			uploadFinished.wait();
+
+			// The buffers captured earlier are the transient upload ones: DirectXTK swaps in
+			// dedicated committed buffers during LoadStaticBuffers, so the GPU addresses have
+			// to be re-collected now that the real ones exist.
+			// Stage 1 (ray tracing): describe every drawable subset with the GPU addresses
+			// of the geometry an acceleration structure needs. This has to run after the
+			// upload: LoadStaticBuffers replaces the transient upload buffers with committed
+			// ones and clears the shared upload handles, so only staticVertexBuffer /
+			// staticIndexBuffer hold the addresses the GPU actually reads.
+			m_subsetGeometries.clear();
+			UINT64 totalSubsetIndices = 0;
+			UINT subsetsWithBadIndexCount = 0;
+
+			for (const auto& mesh : m_model->meshes)
+			{
+				if (!mesh)
+				{
+					continue;
+				}
+
+				auto collectSubset = [&](const DirectX::ModelMeshPart::Collection& parts, bool isAlphaPart)
+				{
+					for (const auto& part : parts)
+					{
+						if (!part || !part->staticVertexBuffer || !part->staticIndexBuffer)
+						{
+							continue;
+						}
+
+						SubsetGeometry subset = {};
+						subset.vertexBuffer = part->staticVertexBuffer.Get();
+						subset.indexBuffer = part->staticIndexBuffer.Get();
+						subset.vertexAddress = part->staticVertexBuffer->GetGPUVirtualAddress();
+						subset.indexAddress = part->staticIndexBuffer->GetGPUVirtualAddress();
+						subset.vertexStride = part->vertexStride;
+						subset.vertexCount = part->vertexStride
+							? static_cast<UINT>(part->vertexBufferSize / part->vertexStride)
+							: 0;
+						subset.vertexOffset = static_cast<UINT>(part->vertexOffset);
+						subset.startIndex = part->startIndex;
+						subset.indexCount = part->indexCount;
+						subset.indexFormat = part->indexFormat;
+						subset.materialId = part->materialIndex;
+						subset.isAlpha = isAlphaPart;
+
+						// DXR always reads an index range as a triangle list, so a subset that
+						// is not a whole number of triangles would silently produce triangles
+						// spanning neighbouring subsets.
+						if (subset.indexCount % 3 != 0)
+						{
+							++subsetsWithBadIndexCount;
+						}
+
+						totalSubsetIndices += subset.indexCount;
+						m_subsetGeometries.push_back(subset);
+					}
+				};
+
+				collectSubset(mesh->opaqueMeshParts, false);
+				collectSubset(mesh->alphaMeshParts, true);
+			}
+
+			UINT alphaSubsetCount = 0;
+			for (const auto& subset : m_subsetGeometries)
+			{
+				if (subset.isAlpha)
+				{
+					++alphaSubsetCount;
+				}
+			}
+
+			LogMessage(L"[SdkMeshModel] Ray tracing subsets=" + std::to_wstring(m_subsetGeometries.size())
+				+ L", triangles=" + std::to_wstring(totalSubsetIndices / 3)
+				+ L", alphaSubsets=" + std::to_wstring(alphaSubsetCount));
+
+			if (subsetsWithBadIndexCount > 0)
+			{
+				LogMessage(L"[SdkMeshModel] WARNING: " + std::to_wstring(subsetsWithBadIndexCount)
+					+ L" subset(s) have an index count that is not a multiple of 3; ray tracing geometry would be wrong");
+			}
 		}
 		catch (const std::exception& e)
 		{

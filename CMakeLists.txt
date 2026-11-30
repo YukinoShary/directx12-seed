@@ -85,6 +85,34 @@ endforeach()
 
 # Finalize App
 
+# =============================================================
+# Ray tracing shader library (DXIL, compiled by dxc at build time)
+
+set(DXC_CANDIDATES
+    "C:/Program Files (x86)/Windows Kits/10/bin/10.0.26100.0/x64/dxc.exe")
+file(GLOB DXC_GLOBS "C:/Program Files (x86)/Windows Kits/10/bin/10.0.*/x64/dxc.exe")
+list(APPEND DXC_CANDIDATES ${DXC_GLOBS})
+foreach(candidate ${DXC_CANDIDATES})
+    if(EXISTS "${candidate}")
+        set(DXC_EXE "${candidate}")
+        break()
+    endif()
+endforeach()
+
+if(DXC_EXE)
+    message(STATUS "Using dxc for the ray tracing library: ${DXC_EXE}")
+    add_custom_command(
+        OUTPUT ${CMAKE_CURRENT_SOURCE_DIR}/assets/rt_debug.dxil
+        COMMAND "${DXC_EXE}" -T lib_6_3 -Fo ${CMAKE_CURRENT_SOURCE_DIR}/assets/rt_debug.dxil
+                ${CMAKE_CURRENT_SOURCE_DIR}/assets/rt_debug.hlsl
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/assets/rt_debug.hlsl
+        COMMENT "Compiling rt_debug.hlsl (lib_6_3)")
+    add_custom_target(raytracing_shaders DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/assets/rt_debug.dxil)
+else()
+    message(WARNING "dxc.exe not found: ray tracing shaders will not be compiled")
+endif()
+
+# =============================================================
 xwin_add_executable(
     ${PROJECT_NAME}
     "${FILE_SOURCES}"
@@ -132,3 +160,6 @@ set_target_properties(${PROJECT_NAME} PROPERTIES
 # Change working directory to top dir to access `assets/shaders/` folder
 set_property(TARGET ${PROJECT_NAME} PROPERTY VS_DEBUGGER_WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/..)
 set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT ${PROJECT_NAME})
+if(TARGET raytracing_shaders)
+    add_dependencies(${PROJECT_NAME} raytracing_shaders)
+endif()

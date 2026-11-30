@@ -6,7 +6,7 @@ GlassWall::GlassWall(float height, float width, float thickness, float transmitt
 	: m_height(height)
 	, m_width(width)
 	, m_thickness(thickness)
-	, m_transmittance(std::clamp(transmittance, 0.0f, 1.0f))
+	, m_transmittance(ClampUnit(transmittance))
 {
 	BuildGeometry();
 }
