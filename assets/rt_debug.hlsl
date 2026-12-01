@@ -48,9 +48,12 @@ void RayGenDebug()
     DebugPayload payload;
     payload.hitDistance = -1.0f;
 
-    // multiplier = 0: a single hit group record serves every geometry, so the geometry
-    // index must not be added to the hit group index.
-    TraceRay(gScene, 0xFF, 0, 0, 0, 0, ray, payload);
+    // TraceRay(AS, RayFlags, InstanceInclusionMask, RayContributionToHitGroupIndex,
+    //          MultiplierForGeometryContributionToHitGroupIndex, MissShaderIndex, Ray, Payload).
+    // RayFlags must be 0 (no culling) and the inclusion mask must match the instance mask
+    // (0xFF); passing 0xFF as the flags and 0 as the mask culled every triangle and
+    // skipped every instance, which is why every ray missed.
+    TraceRay(gScene, 0, 0xFF, 0, 0, 0, ray, payload);
 
     if (payload.hitDistance > 0.0f)
     {
