@@ -665,8 +665,8 @@ void Renderer::initializeResources()
         path = pBuf;
         path += "\\";
         std::wstring wpath = std::wstring(path.begin(), path.end());
-        std::wstring vertPath = wpath + L"assets\\model_lit.vert.hlsl";
-        std::wstring fragPath = wpath + L"assets\\model_lit.frag.hlsl";
+        std::wstring vertPath = wpath + L"shaders\\model_lit.vert.hlsl";
+        std::wstring fragPath = wpath + L"shaders\\model_lit.frag.hlsl";
 
         auto checkCompile = [&errors](HRESULT hr)
         {
@@ -1023,9 +1023,9 @@ void Renderer::initializeResources()
         _getcwd(cwdBuffer, 1024);
         const std::string basePath = std::string(cwdBuffer) + "\\";
         std::wstring vertPath(basePath.begin(), basePath.end());
-        vertPath += L"assets\\tonemap.vert.hlsl";
+        vertPath += L"shaders\\tonemap.vert.hlsl";
         std::wstring fragPath(basePath.begin(), basePath.end());
-        fragPath += L"assets\\tonemap.frag.hlsl";
+        fragPath += L"shaders\\tonemap.frag.hlsl";
 
 #if defined(_DEBUG)
         const UINT tonemapCompileFlags = D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;

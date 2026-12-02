@@ -190,12 +190,12 @@ bool RaytracingShadowPass::CreatePipelines(ID3D12Device5* device5, ID3D12Device*
 	const std::string& contentRoot)
 {
 	const std::wstring dxilPath = std::wstring(contentRoot.begin(), contentRoot.end())
-		+ L"\\assets\\rt_shadow.dxil";
+		+ L"\\shaders\\rt_shadow.dxil";
 
 	std::vector<char> dxilBytes;
 	if (!ReadFileBytes(dxilPath, dxilBytes))
 	{
-		printf("[RT] shadow pass: could not read assets\\rt_shadow.dxil\n");
+		printf("[RT] shadow pass: could not read shaders\\rt_shadow.dxil\n");
 		return false;
 	}
 
@@ -435,8 +435,8 @@ bool RaytracingShadowPass::CreateCompositePipeline(ID3D12Device* device, const s
 	}
 
 	const std::wstring root(contentRoot.begin(), contentRoot.end());
-	const std::wstring vertexPath = root + L"\\assets\\tonemap.vert.hlsl";
-	const std::wstring pixelPath = root + L"\\assets\\rt_shadow_blit.frag.hlsl";
+	const std::wstring vertexPath = root + L"\\shaders\\tonemap.vert.hlsl";
+	const std::wstring pixelPath = root + L"\\shaders\\rt_shadow_blit.frag.hlsl";
 
 #if defined(_DEBUG)
 	const UINT compileFlags = D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;

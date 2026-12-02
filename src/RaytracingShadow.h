@@ -10,7 +10,7 @@
 
 #include "RaytracingAS.h"   // D3D12ResourcePtr and AccelerationStructure::CreateGpuBuffer
 
-// Matches cbuffer ShadowCB in assets/rt_shadow.hlsl.
+// Matches cbuffer ShadowCB in shaders/rt_shadow.hlsl.
 struct ShadowCameraConstants
 {
 	DirectX::XMFLOAT4 position;      // xyz: eye position
@@ -50,7 +50,7 @@ public:
 	RaytracingShadowPass(RaytracingShadowPass&&) noexcept = default;
 	RaytracingShadowPass& operator=(RaytracingShadowPass&&) noexcept = default;
 
-	// `contentRoot` is the directory that holds assets\rt_shadow.dxil (usually the cwd).
+	// `contentRoot` is the directory that holds shaders\rt_shadow.dxil (usually the cwd).
 	// Re-initialising with a different size rebuilds the off-screen target.
 	bool Initialize(ID3D12Device5* device5, ID3D12Device* device,
 		UINT width, UINT height, const std::string& contentRoot);

@@ -67,13 +67,13 @@ void Renderer::createRaytracingPipeline()
 	const std::string basePath = std::string(cwdBuffer) + "\\";
 
 	std::wstring rtShaderPath(basePath.begin(), basePath.end());
-	rtShaderPath += L"assets\\rt_debug.hlsl";
+	rtShaderPath += L"shaders\\rt_debug.hlsl";
 
 	std::wstring blitShaderPath(basePath.begin(), basePath.end());
-	blitShaderPath += L"assets\\rt_debug_blit.frag.hlsl";
+	blitShaderPath += L"shaders\\rt_debug_blit.frag.hlsl";
 
 	std::wstring fullscreenPath(basePath.begin(), basePath.end());
-	fullscreenPath += L"assets\\tonemap.vert.hlsl";
+	fullscreenPath += L"shaders\\tonemap.vert.hlsl";
 
 #if defined(_DEBUG)
 	const UINT compileFlags = D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
@@ -84,12 +84,12 @@ void Renderer::createRaytracingPipeline()
 	// D3DCompile cannot produce lib_6_3, so the DXIL library is compiled by dxc at build
 	// time (see CMakeLists.txt) and loaded here.
 	std::wstring dxilPath(basePath.begin(), basePath.end());
-	dxilPath += L"assets\\rt_debug.dxil";
+	dxilPath += L"shaders\\rt_debug.dxil";
 
 	std::FILE* dxilFile = nullptr;
 	if (_wfopen_s(&dxilFile, dxilPath.c_str(), L"rb") != 0 || dxilFile == nullptr)
 	{
-		printf("[RT] could not open assets\\rt_debug.dxil (build the raytracing_shaders target)\n");
+		printf("[RT] could not open shaders\\rt_debug.dxil (build the raytracing_shaders target)\n");
 		return;
 	}
 
@@ -108,7 +108,7 @@ void Renderer::createRaytracingPipeline()
 
 	if (dxilBytes.empty())
 	{
-		printf("[RT] assets\\rt_debug.dxil is empty\n");
+		printf("[RT] shaders\\rt_debug.dxil is empty\n");
 		return;
 	}
 
