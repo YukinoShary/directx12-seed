@@ -3,6 +3,7 @@
 #include "CrossWindow/CrossWindow.h"
 #include "CrossWindow/Graphics.h"
 #include "RaytracingAS.h"
+#include "RaytracingShadow.h"
 #include "SdkMeshModel.h"
 #include "ToonMaterials.h"
 
@@ -226,6 +227,11 @@ class Renderer
     D3D12_GPU_VIRTUAL_ADDRESS mRtMissAddress;
     D3D12_GPU_VIRTUAL_ADDRESS mRtHitGroupAddress;
     RTCameraConstants mRtCamera;
+
+    // Stage 4: ray traced shadows. Owns its pipeline, visibility target and composite.
+    RaytracingShadowPass mShadowPass;
+    bool mRtDebugOverlay = false;   // stage 3 hit-distance preview, off by default
+    bool mRtShadowsEnabled = true;  // stage 4 ray traced shadows
 
     ID3D12Device5* mDevice5;                   // null when the device cannot do DXR
     ID3D12GraphicsCommandList4* mCommandList4; // null when the list cannot be upgraded

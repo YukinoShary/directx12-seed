@@ -1118,6 +1118,16 @@ void Renderer::initializeResources()
     queryRaytracingSupport();
     buildAccelerationStructures();
     createRaytracingPipeline();
+
+    // Stage 4: ray traced shadows. The pass owns every GPU object it needs and releases
+    // them again in its destructor.
+    {
+        char workingDirectory[1024] = {};
+        _getcwd(workingDirectory, 1024);
+        mShadowPass.Initialize(mDevice5, mDevice, mWidth, mHeight,
+            std::string(workingDirectory));
+        mShadowPass.SetLight({1.4f, 3.2f, -2.2f}, 1.0f);   // above, right and in front of the model
+    }
     // Command lists are created in the recording state, but there is nothing
     // to record yet. The main loop expects it to be closed, so close it now.
     ThrowIfFailed(mCommandList->Close());
@@ -1155,6 +1165,7 @@ void Renderer::initializeResources()
 
 void Renderer::destroyResources()
 {
+    mShadowPass.Release();
     releaseRaytracingPipeline();
     // Sync
     CloseHandle(mFenceEvent);
@@ -1378,7 +1389,12 @@ void Renderer::setupCommands()
         const float tanHalfFovY = tanf(DirectX::XMConvertToRadians(45.0f) * 0.5f);
         const float aspect = static_cast<float>(mWidth) / static_cast<float>(mHeight);
         mRtCamera.params = {tanHalfFovY * aspect, tanHalfFovY, 0.0f, 0.0f};
-    }
+
+        // The shadow pass unprojects the same view * projection the rasteriser uses.
+        DirectX::XMFLOAT4X4 viewProjF;
+        DirectX::XMStoreFloat4x4(&viewProjF, DirectX::XMMatrixMultiply(view, projection));
+        mShadowPass.SetCamera({eye.x, eye.y, eye.z}, viewProjF,
+            tanHalfFovY * aspect, tanHalfFovY);    }
 
     DirectX::XMStoreFloat4x4(&uboVS.modelMatrix, world);
     DirectX::XMStoreFloat4x4(&uboVS.viewMatrix, view);
@@ -1588,8 +1604,17 @@ void Renderer::setupCommands()
         }
     }
 
-    // ---- Ray tracing debug pass (stage 3) ----
-    if (mRtPipelineReady)
+    // ---- Ray traced shadows (stage 4) ----
+    if (mRtShadowsEnabled && mShadowPass.IsReady() && mTlas.IsValid())
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE shadowTarget(mRtvHeap->GetCPUDescriptorHandleForHeapStart());
+        shadowTarget.ptr += static_cast<SIZE_T>(backbufferCount) * mRtvDescriptorSize;
+        mShadowPass.Dispatch(mCommandList4, mTlas.GetGpuAddress(), shadowTarget);
+    }
+
+    // ---- Ray tracing debug overlay (stage 3): off by default now that the shadow pass
+    //      is the real consumer. Set mRtDebugOverlay to inspect hit distances again. ----
+    if (mRtDebugOverlay && mRtPipelineReady)
     {
         dispatchRaytracingDebug();
     }
@@ -1790,6 +1815,15 @@ void Renderer::resize(unsigned width, unsigned height)
     destroyFrameBuffer();
     setupSwapchain(width, height);
     initFrameBuffer();
+
+    // The shadow pass owns a visibility target that has to follow the new resolution.
+    if (mShadowPass.IsReady())
+    {
+        char workingDirectory[1024] = {};
+        _getcwd(workingDirectory, 1024);
+        mShadowPass.Initialize(mDevice5, mDevice, mWidth, mHeight,
+            std::string(workingDirectory));
+    }
 }
 
 void Renderer::render()

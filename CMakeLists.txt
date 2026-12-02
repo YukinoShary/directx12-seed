@@ -103,11 +103,17 @@ if(DXC_EXE)
     message(STATUS "Using dxc for the ray tracing library: ${DXC_EXE}")
     add_custom_command(
         OUTPUT ${CMAKE_CURRENT_SOURCE_DIR}/assets/rt_debug.dxil
+               ${CMAKE_CURRENT_SOURCE_DIR}/assets/rt_shadow.dxil
         COMMAND "${DXC_EXE}" -T lib_6_3 -Fo ${CMAKE_CURRENT_SOURCE_DIR}/assets/rt_debug.dxil
                 ${CMAKE_CURRENT_SOURCE_DIR}/assets/rt_debug.hlsl
+        COMMAND "${DXC_EXE}" -T lib_6_3 -Fo ${CMAKE_CURRENT_SOURCE_DIR}/assets/rt_shadow.dxil
+                ${CMAKE_CURRENT_SOURCE_DIR}/assets/rt_shadow.hlsl
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/assets/rt_debug.hlsl
-        COMMENT "Compiling rt_debug.hlsl (lib_6_3)")
-    add_custom_target(raytracing_shaders DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/assets/rt_debug.dxil)
+                ${CMAKE_CURRENT_SOURCE_DIR}/assets/rt_shadow.hlsl
+        COMMENT "Compiling the ray tracing shader libraries (lib_6_3)")
+    add_custom_target(raytracing_shaders DEPENDS
+        ${CMAKE_CURRENT_SOURCE_DIR}/assets/rt_debug.dxil
+        ${CMAKE_CURRENT_SOURCE_DIR}/assets/rt_shadow.dxil)
 else()
     message(WARNING "dxc.exe not found: ray tracing shaders will not be compiled")
 endif()
