@@ -24,20 +24,54 @@ struct D3D12ResourceDeleter
 
 using D3D12ResourcePtr = std::unique_ptr<ID3D12Resource, D3D12ResourceDeleter>;
 
+// Common state and behaviour shared by the bottom- and top-level acceleration structures:
+// the structure resource, its GPU address, and the one-shot build/barrier/fence plumbing.
+// The concrete structures differ only in how they assemble the build inputs.
+class AccelerationStructure
+{
+public:
+	virtual ~AccelerationStructure() = default;
+
+	// Exclusive ownership: an acceleration structure cannot be copied (two objects would
+	// release the same D3D12 resource), but it can be moved.
+	AccelerationStructure(const AccelerationStructure&) = delete;
+	AccelerationStructure& operator=(const AccelerationStructure&) = delete;
+	AccelerationStructure(AccelerationStructure&&) noexcept = default;
+	AccelerationStructure& operator=(AccelerationStructure&&) noexcept = default;
+
+	bool IsValid() const { return m_asBuffer != nullptr; }
+	ID3D12Resource* GetResource() const { return m_asBuffer.get(); }
+	D3D12_GPU_VIRTUAL_ADDRESS GetGpuAddress() const { return m_gpuAddress; }
+	uint64_t GetSizeBytes() const { return m_sizeBytes; }
+
+	// Committed-buffer factory, also used by the ray tracing pass for its SBT and camera
+	// constant buffer.
+	static D3D12ResourcePtr CreateGpuBuffer(ID3D12Device* device, UINT64 size,
+		D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES initialState, const wchar_t* name,
+		D3D12_HEAP_TYPE heapType = D3D12_HEAP_TYPE_DEFAULT);
+
+protected:
+	AccelerationStructure() = default;
+
+	// Records a one-shot build (optionally surrounding it with caller-supplied barriers),
+	// submits it, and blocks until the GPU finishes.
+	bool SubmitBuild(ID3D12Device5* device5, ID3D12CommandQueue* queue,
+		const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC& buildDesc,
+		const std::vector<D3D12_RESOURCE_BARRIER>* preBuildBarriers = nullptr,
+		const std::vector<D3D12_RESOURCE_BARRIER>* postBuildBarriers = nullptr);
+
+	D3D12ResourcePtr m_asBuffer;
+	D3D12_GPU_VIRTUAL_ADDRESS m_gpuAddress = 0;
+	uint64_t m_sizeBytes = 0;
+};
+
 // Owns one bottom-level acceleration structure (BLAS) covering the whole model.
 // The BLAS is derived data: it is built once from the vertex/index buffers that
 // DirectXTK already uploaded, so the sdkmesh file is never modified or re-read.
-class BottomLevelAS
+class BottomLevelAS : public AccelerationStructure
 {
 public:
 	BottomLevelAS() = default;
-
-	// Exclusive ownership: the BLAS cannot be copied, only moved. Copying would mean two
-	// objects releasing the same D3D12 resource, and a BVH cannot be duplicated anyway.
-	BottomLevelAS(const BottomLevelAS&) = delete;
-	BottomLevelAS& operator=(const BottomLevelAS&) = delete;
-	BottomLevelAS(BottomLevelAS&&) noexcept = default;
-	BottomLevelAS& operator=(BottomLevelAS&&) noexcept = default;
 
 	// Records and submits a one-shot build on `queue`, then blocks until the GPU is done.
 	// Returns false (leaving the object empty) when DXR is unavailable, the driver refuses
@@ -47,32 +81,26 @@ public:
 
 	void Destroy();
 
-	bool IsValid() const { return m_asBuffer != nullptr; }
-	ID3D12Resource* GetResource() const { return m_asBuffer.get(); }
-	D3D12_GPU_VIRTUAL_ADDRESS GetGpuAddress() const { return m_gpuAddress; }
-	uint64_t GetSizeBytes() const { return m_sizeBytes; }
 	uint64_t GetScratchBytes() const { return m_scratchBytes; }
 	uint32_t GetGeometryCount() const { return m_geometryCount; }
 
 private:
-	D3D12ResourcePtr m_asBuffer;
-	D3D12_GPU_VIRTUAL_ADDRESS m_gpuAddress = 0;
-	uint64_t m_sizeBytes = 0;
+	// Adds one transition per distinct resource (the model shares a single vertex and a
+	// single index buffer across all subsets, so duplicates must be filtered out).
+	static void AddTransition(std::vector<D3D12_RESOURCE_BARRIER>& barriers,
+		std::vector<ID3D12Resource*>& uniqueResources, ID3D12Resource* resource,
+		D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after);
+
 	uint64_t m_scratchBytes = 0;
 	uint32_t m_geometryCount = 0;
 };
 
 // Owns the top-level acceleration structure: a single instance that references the BLAS
 // with the same world transform the rasterizer uses.
-class TopLevelAS
+class TopLevelAS : public AccelerationStructure
 {
 public:
 	TopLevelAS() = default;
-
-	TopLevelAS(const TopLevelAS&) = delete;
-	TopLevelAS& operator=(const TopLevelAS&) = delete;
-	TopLevelAS(TopLevelAS&&) noexcept = default;
-	TopLevelAS& operator=(TopLevelAS&&) noexcept = default;
 
 	// `worldTransform` must match the matrix used for rasterization (including the Z
 	// mirror the model was exported with), otherwise rays hit a different placement.
@@ -81,13 +109,6 @@ public:
 
 	void Destroy();
 
-	bool IsValid() const { return m_asBuffer != nullptr; }
-	D3D12_GPU_VIRTUAL_ADDRESS GetGpuAddress() const { return m_gpuAddress; }
-	uint64_t GetSizeBytes() const { return m_sizeBytes; }
-
 private:
-	D3D12ResourcePtr m_asBuffer;
 	D3D12ResourcePtr m_instanceBuffer;
-	D3D12_GPU_VIRTUAL_ADDRESS m_gpuAddress = 0;
-	uint64_t m_sizeBytes = 0;
 };

@@ -244,22 +244,10 @@ void Renderer::createRaytracingPipeline()
 
 	// ---- shader binding table ----
 	{
-		D3D12_HEAP_PROPERTIES uploadProperties = {};
-		uploadProperties.Type = D3D12_HEAP_TYPE_UPLOAD;
-
-		D3D12_RESOURCE_DESC bufferDesc = {};
-		bufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-		bufferDesc.Width = 256;
-		bufferDesc.Height = 1;
-		bufferDesc.DepthOrArraySize = 1;
-		bufferDesc.MipLevels = 1;
-		bufferDesc.Format = DXGI_FORMAT_UNKNOWN;
-		bufferDesc.SampleDesc.Count = 1;
-		bufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
-		if (FAILED(mDevice->CreateCommittedResource(&uploadProperties, D3D12_HEAP_FLAG_NONE,
-			&bufferDesc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-			IID_PPV_ARGS(&mRtSbtBuffer))))
+		mRtSbtBuffer = AccelerationStructure::CreateGpuBuffer(mDevice, 256, D3D12_RESOURCE_FLAG_NONE,
+			D3D12_RESOURCE_STATE_GENERIC_READ, L"RT shader binding table",
+			D3D12_HEAP_TYPE_UPLOAD);
+		if (!mRtSbtBuffer)
 		{
 			printf("[RT] could not allocate the shader binding table\n");
 			return;
@@ -297,22 +285,10 @@ void Renderer::createRaytracingPipeline()
 
 	// ---- camera constants ----
 	{
-		D3D12_HEAP_PROPERTIES uploadProperties = {};
-		uploadProperties.Type = D3D12_HEAP_TYPE_UPLOAD;
-
-		D3D12_RESOURCE_DESC bufferDesc = {};
-		bufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-		bufferDesc.Width = 256;
-		bufferDesc.Height = 1;
-		bufferDesc.DepthOrArraySize = 1;
-		bufferDesc.MipLevels = 1;
-		bufferDesc.Format = DXGI_FORMAT_UNKNOWN;
-		bufferDesc.SampleDesc.Count = 1;
-		bufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
-		if (FAILED(mDevice->CreateCommittedResource(&uploadProperties, D3D12_HEAP_FLAG_NONE,
-			&bufferDesc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-			IID_PPV_ARGS(&mRtConstantBuffer))))
+		mRtConstantBuffer = AccelerationStructure::CreateGpuBuffer(mDevice, 256, D3D12_RESOURCE_FLAG_NONE,
+			D3D12_RESOURCE_STATE_GENERIC_READ, L"RT camera constants",
+			D3D12_HEAP_TYPE_UPLOAD);
+		if (!mRtConstantBuffer)
 		{
 			printf("[RT] could not allocate the ray tracing constant buffer\n");
 			return;
@@ -384,14 +360,9 @@ void Renderer::releaseRaytracingPipeline()
 	{
 		mRtConstantBuffer->Unmap(0, nullptr);
 		mRtMappedConstants = nullptr;
-		mRtConstantBuffer->Release();
-		mRtConstantBuffer = nullptr;
 	}
-	if (mRtSbtBuffer)
-	{
-		mRtSbtBuffer->Release();
-		mRtSbtBuffer = nullptr;
-	}
+	mRtConstantBuffer.reset();
+	mRtSbtBuffer.reset();
 	if (mRtBlitPipelineState)
 	{
 		mRtBlitPipelineState->Release();

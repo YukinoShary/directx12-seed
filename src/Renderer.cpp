@@ -69,8 +69,8 @@ Renderer::Renderer(xwin::Window& window)
     mRtRootSignature = nullptr;
     mRtStateObject = nullptr;
     mRtStateObjectProps = nullptr;
-    mRtSbtBuffer = nullptr;
-    mRtConstantBuffer = nullptr;
+    mRtSbtBuffer.reset();
+    mRtConstantBuffer.reset();
     mRtMappedConstants = nullptr;
     mRtOutputTexture = nullptr;
     mRtOutputState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;

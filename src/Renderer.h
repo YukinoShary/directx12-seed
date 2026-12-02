@@ -215,8 +215,8 @@ class Renderer
     ID3D12RootSignature* mRtRootSignature;
     ID3D12StateObject* mRtStateObject;
     ID3D12StateObjectProperties* mRtStateObjectProps;
-    ID3D12Resource* mRtSbtBuffer;
-    ID3D12Resource* mRtConstantBuffer;
+    D3D12ResourcePtr mRtSbtBuffer;
+    D3D12ResourcePtr mRtConstantBuffer;
     RTCameraConstants* mRtMappedConstants;
     ID3D12Resource* mRtOutputTexture;
     D3D12_RESOURCE_STATES mRtOutputState;
