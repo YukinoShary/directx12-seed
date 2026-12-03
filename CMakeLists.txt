@@ -73,12 +73,28 @@ file(GLOB_RECURSE FILE_SOURCES CONFIGURE_DEPENDS RELATIVE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/*.h
 )
 
+# The HLSL shaders are not compiled by the C++ toolchain (the ray tracing ones are
+# built by dxc below, the rest are compiled at runtime). They are still listed as
+# sources with HEADER_FILE_ONLY so they show up in the solution explorer.
+file(GLOB_RECURSE SHADER_SOURCES CONFIGURE_DEPENDS RELATIVE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.hlsl
+)
+if(SHADER_SOURCES)
+    set_source_files_properties(${SHADER_SOURCES} PROPERTIES HEADER_FILE_ONLY TRUE)
+    list(APPEND FILE_SOURCES ${SHADER_SOURCES})
+endif()
+
 # Solution Filters
 foreach(source IN LISTS FILE_SOURCES)
     get_filename_component(source_path "${source}" PATH)
     string(REPLACE "/" "\\" source_path_msvc "${source_path}")
-    string(REPLACE "src" "" source_path_final "${source_path_msvc}")
-    source_group("${source_path_final}" FILES "${source}")
+    if(source_path_msvc MATCHES "^shaders")
+        source_group("Shaders" FILES "${source}")
+    else()
+        string(REPLACE "src" "" source_path_final "${source_path_msvc}")
+        source_group("${source_path_final}" FILES "${source}")
+    endif()
 endforeach()
 
 # =============================================================
