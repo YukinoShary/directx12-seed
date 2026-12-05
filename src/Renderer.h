@@ -196,41 +196,10 @@ class Renderer
     void queryRaytracingSupport();
     void buildAccelerationStructures();
 
-    // Stage 3: ray tracing pipeline (TLAS + debug dispatch).
-    struct RTCameraConstants
-    {
-        DirectX::XMFLOAT4 position;
-        DirectX::XMFLOAT4 right;
-        DirectX::XMFLOAT4 up;
-        DirectX::XMFLOAT4 forward;
-        DirectX::XMFLOAT4 params;   // x: tan(fovX/2), y: tan(fovY/2)
-    };
-
-    void createRaytracingPipeline();
-    void releaseRaytracingPipeline();
-    void dispatchRaytracingDebug();
-
     TopLevelAS mTlas;
-    bool mRtPipelineReady;
-    bool mRtTlasSrvPending;
-    ID3D12RootSignature* mRtRootSignature;
-    ID3D12StateObject* mRtStateObject;
-    ID3D12StateObjectProperties* mRtStateObjectProps;
-    D3D12ResourcePtr mRtSbtBuffer;
-    D3D12ResourcePtr mRtConstantBuffer;
-    RTCameraConstants* mRtMappedConstants;
-    ID3D12Resource* mRtOutputTexture;
-    D3D12_RESOURCE_STATES mRtOutputState;
-    ID3D12DescriptorHeap* mRtHeap;
-    ID3D12PipelineState* mRtBlitPipelineState;
-    D3D12_GPU_VIRTUAL_ADDRESS mRtRayGenAddress;
-    D3D12_GPU_VIRTUAL_ADDRESS mRtMissAddress;
-    D3D12_GPU_VIRTUAL_ADDRESS mRtHitGroupAddress;
-    RTCameraConstants mRtCamera;
 
     // Stage 4: ray traced shadows. Owns its pipeline, visibility target and composite.
     RaytracingShadowPass mShadowPass;
-    bool mRtDebugOverlay = false;   // stage 3 hit-distance preview, off by default
     bool mRtShadowsEnabled = true;  // stage 4 ray traced shadows
 
     ID3D12Device5* mDevice5;                   // null when the device cannot do DXR

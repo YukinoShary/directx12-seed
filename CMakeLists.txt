@@ -118,17 +118,14 @@ endforeach()
 if(DXC_EXE)
     message(STATUS "Using dxc for the ray tracing library: ${DXC_EXE}")
     add_custom_command(
-        OUTPUT ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rt_debug.dxil
-               ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rt_shadow.dxil
-        COMMAND "${DXC_EXE}" -T lib_6_3 -Fo ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rt_debug.dxil
-                ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rt_debug.hlsl
-        COMMAND "${DXC_EXE}" -T lib_6_3 -Fo ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rt_shadow.dxil
+        OUTPUT ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rt_shadow.dxil
+        # lib_6_5 because the any-hit shader uses GeometryIndex(), which the lib_6_3
+        # validator rejects.
+        COMMAND "${DXC_EXE}" -T lib_6_5 -Fo ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rt_shadow.dxil
                 ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rt_shadow.hlsl
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rt_debug.hlsl
-                ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rt_shadow.hlsl
-        COMMENT "Compiling the ray tracing shader libraries (lib_6_3)")
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rt_shadow.hlsl
+        COMMENT "Compiling the ray tracing shader library (lib_6_3)")
     add_custom_target(raytracing_shaders DEPENDS
-        ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rt_debug.dxil
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rt_shadow.dxil)
 else()
     message(WARNING "dxc.exe not found: ray tracing shaders will not be compiled")

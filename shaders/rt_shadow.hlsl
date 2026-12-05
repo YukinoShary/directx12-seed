@@ -21,6 +21,9 @@ cbuffer ShadowCB : register(b0)
 {
     ShadowCamera gCamera;
     ShadowLight gLight;
+    // Bit i set = BLAS geometry i is alpha tested (skirt, hair). Shadow rays skip those so
+    // they do not cast a solid black block.
+    uint4 gAlphaGeometryMask;
 };
 
 RaytracingAccelerationStructure gScene : register(t0);
@@ -30,6 +33,7 @@ struct ShadowPayload
 {
     float hitDistance;   // -1 when the primary ray missed
     float visibility;    // 1 = lit, 0 = occluded
+    uint  kind;          // 0 = primary ray, 1 = shadow ray
 };
 
 [shader("raygeneration")]
@@ -65,6 +69,7 @@ void RayGenShadow()
     ShadowPayload payload;
     payload.hitDistance = -1.0f;
     payload.visibility = 1.0f;
+    payload.kind = 0u;
 
     TraceRay(gScene, 0, 0xFF, 0, 0, 0, primary, payload);
 
@@ -88,6 +93,7 @@ void RayGenShadow()
         ShadowPayload shadowPayload;
         shadowPayload.hitDistance = 0.0f;
         shadowPayload.visibility = 1.0f;
+        shadowPayload.kind = 1u;
 
         // Only the visibility flag matters, so stop at the first occluder.
         TraceRay(gScene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFF, 0, 0, 0,
@@ -115,4 +121,19 @@ void ClosestHitShadow(inout ShadowPayload payload, in BuiltInTriangleIntersectio
 {
     payload.hitDistance = RayTCurrent();
     payload.visibility = 0.0f;   // blocks the light
+}
+
+[shader("anyhit")]
+void AnyHitShadow(inout ShadowPayload payload, in BuiltInTriangleIntersectionAttributes attributes)
+{
+    if (payload.kind == 0u)
+    {
+        return;   // the primary ray still stops on the skirt, so its mask stays correct
+    }
+
+    const uint geometry = GeometryIndex();
+    if ((gAlphaGeometryMask.x & (1u << geometry)) != 0u)
+    {
+        IgnoreHit();   // alpha tested surface: it does not cast a solid shadow
+    }
 }

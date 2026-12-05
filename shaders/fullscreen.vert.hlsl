@@ -4,7 +4,8 @@ struct VSOut
     float2 uv : TEXCOORD0;
 };
 
-// Full-screen triangle: no vertex buffer, no input layout.
+// Generates a full-screen triangle from SV_VertexID alone: no vertex buffer and no
+// input layout. Shared by the tonemap pass and the ray traced shadow composite.
 VSOut main(uint vertexId : SV_VertexID)
 {
     const float2 uv = float2((vertexId << 1) & 2, vertexId & 2);

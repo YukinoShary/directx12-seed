@@ -30,6 +30,8 @@ struct ShadowConstants
 {
 	ShadowCameraConstants camera;
 	ShadowLightConstants light;
+	// Bit i set = BLAS geometry i is alpha tested (skirt, hair); shadow rays skip it.
+	DirectX::XMUINT4 alphaGeometryMask;
 };
 
 // Owns every GPU object the ray traced shadow pass needs: the ray tracing root signature,
@@ -68,11 +70,30 @@ public:
 
 	void SetLight(const DirectX::XMFLOAT3& position, float strength);
 
+	// Bit i set = BLAS geometry i is alpha tested; shadow rays ignore those geometries.
+	void SetAlphaGeometryMask(UINT mask);
+
+	// How much of the scene a fully occluded pixel loses: 0 = no shadow, 1 = black.
+	// Goes to the composite pass as a root 32-bit constant, so it needs no rebuild.
+	void SetShadowStrength(float strength);
+
 	// Records the ray dispatch and the darkening composite into `commandList`.
 	void Dispatch(ID3D12GraphicsCommandList4* commandList,
 		D3D12_GPU_VIRTUAL_ADDRESS tlasAddress, const D3D12_CPU_DESCRIPTOR_HANDLE& targetRtv);
 
 private:
+	// Descriptor heap slot layout. This enum is the single source of truth for the slots:
+	// views are created and bound by slot name, never by adding to a handle at the call site.
+	enum class DescriptorSlot : UINT
+	{
+		VisibilityUav = 0,   // RWTexture2D gVisibility : register(u0) -- written by the raygen
+		VisibilitySrv = 1,   // Texture2D gVisibility : register(t0)   -- sampled by the composite
+		Count
+	};
+
+	D3D12_CPU_DESCRIPTOR_HANDLE CpuDescriptor(DescriptorSlot slot) const;
+	D3D12_GPU_DESCRIPTOR_HANDLE GpuDescriptor(DescriptorSlot slot) const;
+
 	bool CreateTargets(ID3D12Device* device, UINT width, UINT height);
 	bool CreatePipelines(ID3D12Device5* device5, ID3D12Device* device, const std::string& contentRoot);
 	bool CreateCompositePipeline(ID3D12Device* device, const std::string& contentRoot);
@@ -96,6 +117,7 @@ private:
 	D3D12_GPU_VIRTUAL_ADDRESS mMissAddress = 0;
 	D3D12_GPU_VIRTUAL_ADDRESS mHitGroupAddress = 0;
 
+	float mShadowStrength = 0.65f;
 	UINT mWidth = 0;
 	UINT mHeight = 0;
 	UINT mDescriptorSize = 0;

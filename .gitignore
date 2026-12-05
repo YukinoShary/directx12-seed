@@ -355,3 +355,6 @@ shaders/*.dxil
 
 # large model/texture assets are kept locally, not versioned
 assets/
+
+# agent instructions, kept local
+AGENTS.md

@@ -63,22 +63,7 @@ Renderer::Renderer(xwin::Window& window)
     mRaytracingTier = D3D12_RAYTRACING_TIER_NOT_SUPPORTED;
     mRaytracingSupported = false;
 
-    // Stage 3: ray tracing pipeline
-    mRtPipelineReady = false;
-    mRtTlasSrvPending = false;
-    mRtRootSignature = nullptr;
-    mRtStateObject = nullptr;
-    mRtStateObjectProps = nullptr;
-    mRtSbtBuffer.reset();
-    mRtConstantBuffer.reset();
-    mRtMappedConstants = nullptr;
-    mRtOutputTexture = nullptr;
-    mRtOutputState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    mRtHeap = nullptr;
-    mRtBlitPipelineState = nullptr;
-    mRtRayGenAddress = 0;
-    mRtMissAddress = 0;
-    mRtHitGroupAddress = 0;
+
     // Current Frame
     mRtvHeap = nullptr;
     mDsvHeap = nullptr;
@@ -356,62 +341,7 @@ void Renderer::initFrameBuffer()
             mHdrTarget, &hdrSrvDesc,
             mTonemapHeap->GetCPUDescriptorHandleForHeapStart());
 
-        // ---- Ray tracing stage 3: debug output texture + descriptor heap ----
-        {
-            D3D12_RESOURCE_DESC outputDesc = {};
-            outputDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            outputDesc.Width = mWidth;
-            outputDesc.Height = mHeight;
-            outputDesc.DepthOrArraySize = 1;
-            outputDesc.MipLevels = 1;
-            outputDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-            outputDesc.SampleDesc.Count = 1;
-            outputDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-            outputDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
-            D3D12_HEAP_PROPERTIES outputHeap = {};
-            outputHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
-
-            if (SUCCEEDED(mDevice->CreateCommittedResource(&outputHeap, D3D12_HEAP_FLAG_NONE,
-                &outputDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
-                IID_PPV_ARGS(&mRtOutputTexture))))
-            {
-                mRtOutputState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-
-                D3D12_DESCRIPTOR_HEAP_DESC rtHeapDesc = {};
-                rtHeapDesc.NumDescriptors = 3;   // 0: TLAS, 1: output UAV, 2: output SRV
-                rtHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-                rtHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-                ThrowIfFailed(mDevice->CreateDescriptorHeap(&rtHeapDesc,
-                                                            IID_PPV_ARGS(&mRtHeap)));
-
-                D3D12_CPU_DESCRIPTOR_HANDLE descriptors(
-                    mRtHeap->GetCPUDescriptorHandleForHeapStart()); 
-
-                // mCbvSrvDescriptorSize is only assigned later in initializeResources, so
-                // it is still zero/garbage here -- query the increment directly.
-                const UINT descriptorIncrement = mDevice->GetDescriptorHandleIncrementSize(
-                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-
-                D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
-                uavDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-                uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-                D3D12_CPU_DESCRIPTOR_HANDLE uavHandle = descriptors;
-                uavHandle.ptr += static_cast<SIZE_T>(1) * descriptorIncrement;
-                mDevice->CreateUnorderedAccessView(mRtOutputTexture, nullptr, &uavDesc, uavHandle);
-
-                D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc2 = {};
-                srvDesc2.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-                srvDesc2.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                srvDesc2.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                srvDesc2.Texture2D.MipLevels = 1;
-                D3D12_CPU_DESCRIPTOR_HANDLE srvHandle = descriptors;
-                srvHandle.ptr += static_cast<SIZE_T>(2) * descriptorIncrement;
-                mDevice->CreateShaderResourceView(mRtOutputTexture, &srvDesc2, srvHandle);
-
-                mRtTlasSrvPending = true;
-            }
-        }
         D3D12_RESOURCE_DESC depthDesc = {};
         depthDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         depthDesc.Alignment = 0;
@@ -487,16 +417,7 @@ void Renderer::destroyFrameBuffer()
         mHdrTarget->Release();
         mHdrTarget = nullptr;
     }
-    if (mRtHeap)
-    {
-        mRtHeap->Release();
-        mRtHeap = nullptr;
-    }
-    if (mRtOutputTexture)
-    {
-        mRtOutputTexture->Release();
-        mRtOutputTexture = nullptr;
-    }
+
 }
 
 void Renderer::initializeResources()
@@ -1023,7 +944,7 @@ void Renderer::initializeResources()
         _getcwd(cwdBuffer, 1024);
         const std::string basePath = std::string(cwdBuffer) + "\\";
         std::wstring vertPath(basePath.begin(), basePath.end());
-        vertPath += L"shaders\\tonemap.vert.hlsl";
+        vertPath += L"shaders\\fullscreen.vert.hlsl";
         std::wstring fragPath(basePath.begin(), basePath.end());
         fragPath += L"shaders\\tonemap.frag.hlsl";
 
@@ -1117,7 +1038,6 @@ void Renderer::initializeResources()
 
     queryRaytracingSupport();
     buildAccelerationStructures();
-    createRaytracingPipeline();
 
     // Stage 4: ray traced shadows. The pass owns every GPU object it needs and releases
     // them again in its destructor.
@@ -1126,7 +1046,25 @@ void Renderer::initializeResources()
         _getcwd(workingDirectory, 1024);
         mShadowPass.Initialize(mDevice5, mDevice, mWidth, mHeight,
             std::string(workingDirectory));
-        mShadowPass.SetLight({1.4f, 3.2f, -2.2f}, 1.0f);   // above, right and in front of the model
+        mShadowPass.SetLight({2.4f, 3.2f, -0.6f}, 1.0f);   // must match kSpotPosition in model_lit.frag.hlsl
+
+        // Alpha tested geometry (skirt, hair) must not cast a solid black shadow. The
+        // subset order is the same order the BLAS geometries were built in.
+        UINT alphaMask = 0;
+        UINT alphaCount = 0;
+        const std::vector<SdkMeshModel::SubsetGeometry>& subsets = mModel.GetSubsetGeometries();
+        for (size_t i = 0; i < subsets.size() && i < 32; ++i)
+        {
+            if (subsets[i].isAlpha)
+            {
+                alphaMask |= (1u << i);
+                ++alphaCount;
+            }
+        }
+        mShadowPass.SetAlphaGeometryMask(alphaMask);
+
+        // How much a fully occluded pixel loses: 0 = no shadow, 1 = black.
+        mShadowPass.SetShadowStrength(0.65f);        printf("[RT] shadow: %u alpha geometry(s) excluded from shadow casting\n", alphaCount);
     }
     // Command lists are created in the recording state, but there is nothing
     // to record yet. The main loop expects it to be closed, so close it now.
@@ -1166,7 +1104,6 @@ void Renderer::initializeResources()
 void Renderer::destroyResources()
 {
     mShadowPass.Release();
-    releaseRaytracingPipeline();
     // Sync
     CloseHandle(mFenceEvent);
 
@@ -1376,25 +1313,17 @@ void Renderer::setupCommands()
         DirectX::XMConvertToRadians(45.0f),
         static_cast<float>(mWidth) / static_cast<float>(mHeight), 0.01f,
         1024.0f);
-    // Camera basis for the ray generation shader (same view matrix as the rasterizer).
+    // The shadow pass unprojects the same view * projection the rasteriser uses.
     {
-        DirectX::XMFLOAT4X4 viewF;
-        DirectX::XMStoreFloat4x4(&viewF, view);
         DirectX::XMFLOAT4 eye;
         DirectX::XMStoreFloat4(&eye, cameraPositionWS);
-        mRtCamera.position = eye;
-        mRtCamera.right = {viewF._11, viewF._12, viewF._13, 0.0f};
-        mRtCamera.up = {viewF._21, viewF._22, viewF._23, 0.0f};
-        mRtCamera.forward = {viewF._31, viewF._32, viewF._33, 0.0f};
         const float tanHalfFovY = tanf(DirectX::XMConvertToRadians(45.0f) * 0.5f);
         const float aspect = static_cast<float>(mWidth) / static_cast<float>(mHeight);
-        mRtCamera.params = {tanHalfFovY * aspect, tanHalfFovY, 0.0f, 0.0f};
-
-        // The shadow pass unprojects the same view * projection the rasteriser uses.
         DirectX::XMFLOAT4X4 viewProjF;
         DirectX::XMStoreFloat4x4(&viewProjF, DirectX::XMMatrixMultiply(view, projection));
         mShadowPass.SetCamera({eye.x, eye.y, eye.z}, viewProjF,
-            tanHalfFovY * aspect, tanHalfFovY);    }
+            tanHalfFovY * aspect, tanHalfFovY);
+    }
 
     DirectX::XMStoreFloat4x4(&uboVS.modelMatrix, world);
     DirectX::XMStoreFloat4x4(&uboVS.viewMatrix, view);
@@ -1612,12 +1541,6 @@ void Renderer::setupCommands()
         mShadowPass.Dispatch(mCommandList4, mTlas.GetGpuAddress(), shadowTarget);
     }
 
-    // ---- Ray tracing debug overlay (stage 3): off by default now that the shadow pass
-    //      is the real consumer. Set mRtDebugOverlay to inspect hit distances again. ----
-    if (mRtDebugOverlay && mRtPipelineReady)
-    {
-        dispatchRaytracingDebug();
-    }
 
     // ---- Tonemap: HDR target -> back buffer ----
     {

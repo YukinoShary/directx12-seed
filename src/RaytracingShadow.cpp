@@ -13,6 +13,7 @@ namespace
 	const wchar_t* kRayGenName = L"RayGenShadow";
 	const wchar_t* kMissName = L"MissShadow";
 	const wchar_t* kClosestHitName = L"ClosestHitShadow";
+	const wchar_t* kAnyHitName = L"AnyHitShadow";
 	const wchar_t* kHitGroupName = L"HitGroupShadow";
 
 	// Shader records must be 32-byte aligned; 64 keeps every table start aligned too.
@@ -24,8 +25,8 @@ namespace
 
 	const DXGI_FORMAT kVisibilityFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
-	// Payload of the shadow shaders: a hit distance plus a visibility flag.
-	const UINT kMaxPayloadBytes = 8;
+	// Payload of the shadow shaders: hit distance, visibility flag and the ray kind.
+	const UINT kMaxPayloadBytes = 12;
 	const UINT kMaxAttributeBytes = 8;   // two barycentrics
 
 	bool ReadFileBytes(const std::wstring& path, std::vector<char>& bytes)
@@ -127,6 +128,20 @@ bool RaytracingShadowPass::Initialize(ID3D12Device5* device5, ID3D12Device* devi
 
 // ---- resources -----------------------------------------------------------------------
 
+D3D12_CPU_DESCRIPTOR_HANDLE RaytracingShadowPass::CpuDescriptor(DescriptorSlot slot) const
+{
+	D3D12_CPU_DESCRIPTOR_HANDLE handle = mHeap->GetCPUDescriptorHandleForHeapStart();
+	handle.ptr += static_cast<SIZE_T>(slot) * mDescriptorSize;
+	return handle;
+}
+
+D3D12_GPU_DESCRIPTOR_HANDLE RaytracingShadowPass::GpuDescriptor(DescriptorSlot slot) const
+{
+	D3D12_GPU_DESCRIPTOR_HANDLE handle = mHeap->GetGPUDescriptorHandleForHeapStart();
+	handle.ptr += static_cast<SIZE_T>(slot) * mDescriptorSize;
+	return handle;
+}
+
 bool RaytracingShadowPass::CreateTargets(ID3D12Device* device, UINT width, UINT height)
 {
 	D3D12_HEAP_PROPERTIES heapProperties = {};
@@ -156,7 +171,7 @@ bool RaytracingShadowPass::CreateTargets(ID3D12Device* device, UINT width, UINT 
 
 	D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
 	heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-	heapDesc.NumDescriptors = 2;   // 0: UAV written by the pass, 1: SRV read by the composite
+	heapDesc.NumDescriptors = static_cast<UINT>(DescriptorSlot::Count);
 	heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
 	if (FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&mHeap))))
 	{
@@ -169,7 +184,7 @@ bool RaytracingShadowPass::CreateTargets(ID3D12Device* device, UINT width, UINT 
 	uavDesc.Format = kVisibilityFormat;
 	uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
 	device->CreateUnorderedAccessView(mVisibilityTarget.get(), nullptr, &uavDesc,
-		mHeap->GetCPUDescriptorHandleForHeapStart());
+		CpuDescriptor(DescriptorSlot::VisibilityUav));
 
 	D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
 	srvDesc.Format = kVisibilityFormat;
@@ -177,9 +192,8 @@ bool RaytracingShadowPass::CreateTargets(ID3D12Device* device, UINT width, UINT 
 	srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 	srvDesc.Texture2D.MipLevels = 1;
 
-	D3D12_CPU_DESCRIPTOR_HANDLE srvHandle = mHeap->GetCPUDescriptorHandleForHeapStart();
-	srvHandle.ptr += static_cast<SIZE_T>(mDescriptorSize);
-	device->CreateShaderResourceView(mVisibilityTarget.get(), &srvDesc, srvHandle);
+	device->CreateShaderResourceView(mVisibilityTarget.get(), &srvDesc,
+		CpuDescriptor(DescriptorSlot::VisibilitySrv));
 
 	return true;
 }
@@ -257,21 +271,23 @@ bool RaytracingShadowPass::CreatePipelines(ID3D12Device5* device5, ID3D12Device*
 	}
 
 	// ---- DXIL library, shader config, pipeline config, global root signature ----
-	D3D12_EXPORT_DESC exports[3] = {};
+	D3D12_EXPORT_DESC exports[4] = {};
 	exports[0].Name = kRayGenName;
 	exports[1].Name = kMissName;
 	exports[2].Name = kClosestHitName;
+	exports[3].Name = kAnyHitName;
 
 	D3D12_DXIL_LIBRARY_DESC libraryDesc = {};
 	libraryDesc.DXILLibrary.pShaderBytecode = dxilBytes.data();
 	libraryDesc.DXILLibrary.BytecodeLength = dxilBytes.size();
-	libraryDesc.NumExports = 3;
+	libraryDesc.NumExports = 4;
 	libraryDesc.pExports = exports;
 
 	D3D12_HIT_GROUP_DESC hitGroupDesc = {};
 	hitGroupDesc.HitGroupExport = kHitGroupName;
 	hitGroupDesc.Type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
 	hitGroupDesc.ClosestHitShaderImport = kClosestHitName;
+	hitGroupDesc.AnyHitShaderImport = kAnyHitName;
 
 	D3D12_RAYTRACING_SHADER_CONFIG shaderConfig = {};
 	shaderConfig.MaxPayloadSizeInBytes = kMaxPayloadBytes;
@@ -390,11 +406,19 @@ bool RaytracingShadowPass::CreateCompositePipeline(ID3D12Device* device, const s
 		srvRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
 		srvRange.OffsetInDescriptorsFromTableStart = 0;
 
-		D3D12_ROOT_PARAMETER1 parameter = {};
-		parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-		parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-		parameter.DescriptorTable.NumDescriptorRanges = 1;
-		parameter.DescriptorTable.pDescriptorRanges = &srvRange;
+		D3D12_ROOT_PARAMETER1 parameters[2] = {};
+
+		parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		parameters[0].DescriptorTable.NumDescriptorRanges = 1;
+		parameters[0].DescriptorTable.pDescriptorRanges = &srvRange;
+
+		// Shadow strength: one root 32-bit constant, so it never needs a descriptor.
+		parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+		parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		parameters[1].Constants.ShaderRegister = 0;
+		parameters[1].Constants.RegisterSpace = 0;
+		parameters[1].Constants.Num32BitValues = 1;
 
 		D3D12_STATIC_SAMPLER_DESC sampler = {};
 		sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
@@ -410,8 +434,8 @@ bool RaytracingShadowPass::CreateCompositePipeline(ID3D12Device* device, const s
 		sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
 		D3D12_ROOT_SIGNATURE_DESC1 signatureDesc = {};
-		signatureDesc.NumParameters = 1;
-		signatureDesc.pParameters = &parameter;
+		signatureDesc.NumParameters = 2;
+		signatureDesc.pParameters = parameters;
 		signatureDesc.NumStaticSamplers = 1;
 		signatureDesc.pStaticSamplers = &sampler;
 		signatureDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
@@ -435,7 +459,7 @@ bool RaytracingShadowPass::CreateCompositePipeline(ID3D12Device* device, const s
 	}
 
 	const std::wstring root(contentRoot.begin(), contentRoot.end());
-	const std::wstring vertexPath = root + L"\\shaders\\tonemap.vert.hlsl";
+	const std::wstring vertexPath = root + L"\\shaders\\fullscreen.vert.hlsl";
 	const std::wstring pixelPath = root + L"\\shaders\\rt_shadow_blit.frag.hlsl";
 
 #if defined(_DEBUG)
@@ -514,6 +538,16 @@ void RaytracingShadowPass::SetLight(const DirectX::XMFLOAT3& position, float str
 	mPendingConstants.light.color = { 1.0f, 1.0f, 1.0f, 1.0f };
 }
 
+void RaytracingShadowPass::SetAlphaGeometryMask(UINT mask)
+{
+	mPendingConstants.alphaGeometryMask = DirectX::XMUINT4(mask, 0u, 0u, 0u);
+}
+
+void RaytracingShadowPass::SetShadowStrength(float strength)
+{
+	mShadowStrength = (strength < 0.0f) ? 0.0f : ((strength > 1.0f) ? 1.0f : strength);
+}
+
 void RaytracingShadowPass::Dispatch(ID3D12GraphicsCommandList4* commandList,
 	D3D12_GPU_VIRTUAL_ADDRESS tlasAddress, const D3D12_CPU_DESCRIPTOR_HANDLE& targetRtv)
 {
@@ -559,7 +593,7 @@ void RaytracingShadowPass::Dispatch(ID3D12GraphicsCommandList4* commandList,
 	commandList->SetComputeRootSignature(mRootSignature.Get());
 	commandList->SetComputeRootConstantBufferView(0, mConstants->GetGPUVirtualAddress());
 	commandList->SetComputeRootShaderResourceView(1, tlasAddress);
-	commandList->SetComputeRootDescriptorTable(2, mHeap->GetGPUDescriptorHandleForHeapStart());
+	commandList->SetComputeRootDescriptorTable(2, GpuDescriptor(DescriptorSlot::VisibilityUav));
 
 	commandList->SetPipelineState1(mStateObject.Get());
 
@@ -613,9 +647,11 @@ void RaytracingShadowPass::Dispatch(ID3D12GraphicsCommandList4* commandList,
 	commandList->SetPipelineState(mCompositePipelineState.Get());
 	commandList->SetGraphicsRootSignature(mCompositeRootSignature.Get());
 
-	D3D12_GPU_DESCRIPTOR_HANDLE srvHandle = mHeap->GetGPUDescriptorHandleForHeapStart();
-	srvHandle.ptr += static_cast<SIZE_T>(mDescriptorSize);
-	commandList->SetGraphicsRootDescriptorTable(0, srvHandle);
+	commandList->SetGraphicsRootDescriptorTable(0, GpuDescriptor(DescriptorSlot::VisibilitySrv));
+
+	UINT strengthBits = 0;
+	std::memcpy(&strengthBits, &mShadowStrength, sizeof(strengthBits));
+	commandList->SetGraphicsRoot32BitConstant(1, strengthBits, 0);
 
 	commandList->DrawInstanced(3, 1, 0, 0);
 }

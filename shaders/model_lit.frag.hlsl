@@ -1,12 +1,3 @@
-struct PointLight
-{
-    float3 position;
-    float range;
-    float3 color;
-    float intensity;
-};
-
-StructuredBuffer<PointLight> gPointLights : register(t16);
 Texture2D gAlbedo : register(t0);
 Texture2D gSphereMap : register(t1);
 Texture2D gAoMap : register(t2);
@@ -37,7 +28,7 @@ static float2 inUv;
 static float3 inWorldPosition;
 
 struct SPIRV_Cross_Input
-{
+{ 
     float3 inNormal : NORMAL;
     float2 inUv : TEXCOORD0;
     float3 inWorldPosition : TEXCOORD1;
@@ -89,46 +80,39 @@ void frag_main()
 
     float3 diffuseSum = float3(0.0f, 0.0f, 0.0f);
     float3 specularSum = float3(0.0f, 0.0f, 0.0f);
-    [unroll]
-    for (int i = 0; i < 2; ++i)
-    {
-        float3 toLight = gPointLights[i].position - inWorldPosition;
-        float distanceToLight = length(toLight);
-        float3 l = toLight / max(distanceToLight, 0.0001f);
-        float rangeAttenuation = saturate(1.0f - distanceToLight / gPointLights[i].range);
-        rangeAttenuation *= rangeAttenuation;
 
-        float3 lightColor = gPointLights[i].color * gPointLights[i].intensity * rangeAttenuation;
-        float ndotl = saturate(dot(n, l));
-        // Blend the toon band with plain lambert so the terminator is not a hard step.
-        float shade = isToon ? lerp(ToonRamp(ndotl), ndotl, 0.65f) : ndotl;
-        float3 halfVector = normalize(l + viewDirection);
-        float ndoth = saturate(dot(n, halfVector));
-        diffuseSum += lightColor * 0.40f * shade;
-        specularSum += lightColor * 0.20f * pow(ndoth, specPower) * step(0.0001f, ndotl);
-    }
+    // ---- Spotlight: the only light in the scene ----
+    // The position matches the ray traced shadow light in Renderer.cpp
+    // (mShadowPass.SetLight), so the ray traced shadows fall exactly where the cone does.
+    static const float3 kSpotPosition = float3(2.4f, 3.2f, -0.6f);
+    static const float3 kSpotTarget = float3(0.8f, 0.1f, 0.27f);
+    static const float kSpotRange = 12.0f;
+    static const float kSpotIntensity = 6.0f;
+    static const float3 kSpotColor = float3(1.0f, 0.97f, 0.93f);
+    static const float kSpotInnerCos = 0.83f;   // ~34 degree half angle
+    static const float kSpotOuterCos = 0.64f;   // ~50 degree half angle
 
-    // XMMatrixLookAtLH stores right/up in the ROWS of the view matrix; reading the columns
-    // (m[0][0], m[1][0], m[2][0]) gives a transposed, wrong vector for the headlight offset.
-    float3 camRight = float3(gViewMatrix[0][0], gViewMatrix[0][1], gViewMatrix[0][2]);
-    float3 camUp = float3(gViewMatrix[1][0], gViewMatrix[1][1], gViewMatrix[1][2]);
-    // Camera-attached point light (headlight), offset up/left of the lens.
-    float3 headPos = gCameraPosition.xyz - 0.4f * camRight + 0.5f * camUp;
-    float3 toHead = headPos - inWorldPosition;
-    float headDist = length(toHead);
-    float3 dirLightDir = toHead / max(headDist, 0.0001f);
-    float headAtten = 1.0f / (1.0f + 0.08f * headDist * headDist);
-    float3 dirLightColor = float3(1.0f, 1.0f, 1.0f);
-    float dirLightIntensity = 0.55f;
+    float3 toLight = kSpotPosition - inWorldPosition;
+    float distanceToLight = length(toLight);
+    float3 l = toLight / max(distanceToLight, 0.0001f);
+    float3 spotAxis = normalize(kSpotTarget - kSpotPosition);
 
-    float headNdotL = saturate(dot(n, dirLightDir));
-    float3 dirHalfVector = normalize(dirLightDir + viewDirection);
-    float headNdotH = saturate(dot(n, dirHalfVector));
-    float3 headColor = dirLightColor * dirLightIntensity * headAtten;
-    // Same soft terminator as the point lights, otherwise the headlight -- the strongest
-    // light in the default view -- would put a hard toon step across the model.
-    diffuseSum += headColor * (isToon ? lerp(ToonRamp(headNdotL), headNdotL, 0.65f) : headNdotL);
-    specularSum += headColor * pow(headNdotH, specPower) * step(0.0001f, headNdotL);
+    // Cone falloff: 1 inside the inner cone, 0 outside the outer cone.
+    float cosAngle = dot(-l, spotAxis);
+    float cone = saturate((cosAngle - kSpotOuterCos) / max(kSpotInnerCos - kSpotOuterCos, 0.0001f));
+    cone *= cone;
+
+    float rangeAttenuation = saturate(1.0f - distanceToLight / kSpotRange);
+    rangeAttenuation *= rangeAttenuation;
+
+    float3 lightColor = kSpotColor * kSpotIntensity * cone * rangeAttenuation;
+    float ndotl = saturate(dot(n, l));
+    // Blend the toon band with plain lambert so the terminator is not a hard step.
+    float shade = isToon ? lerp(ToonRamp(ndotl), ndotl, 0.65f) : ndotl;
+    float3 halfVector = normalize(l + viewDirection);
+    float ndoth = saturate(dot(n, halfVector));
+    diffuseSum += lightColor * 0.40f * shade;
+    specularSum += lightColor * 0.20f * pow(ndoth, specPower) * step(0.0001f, ndotl);
 
     float3 lit = albedo * (gMaterialAmbient.rgb * 0.6f + diffuseSum) +
                  specColor * albedo * specularSum * 0.45f + gMaterialEmissive.rgb;
@@ -170,7 +154,7 @@ void frag_main()
     if (transparentMask > 0.0f)
     {
         float3 clearcoatF0 = float3(0.04f, 0.04f, 0.04f);
-        float viewNdotH = saturate(dot(n, normalize(viewDirection + dirLightDir)));
+        float viewNdotH = saturate(dot(n, normalize(viewDirection + l)));
         float fresnel = 0.04f + 0.96f * pow(1.0f - saturate(dot(n, viewDirection)), 5.0f);
         float clearcoatSpecular = pow(viewNdotH, 128.0f) * fresnel;
         clearcoat = clearcoatF0 * clearcoatSpecular * 2.5f;
