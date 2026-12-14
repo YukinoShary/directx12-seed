@@ -17,6 +17,9 @@ struct ShadowCameraConstants
 	// Inverse of view * projection. Unprojecting NDC with it keeps the ray generation
 	// independent of how the view matrix is stored, which is what the rasteriser uses.
 	DirectX::XMFLOAT4X4 invViewProj;
+	// Forward view * projection. The raygen stores the NDC z of the hit point so the
+	// temporal pass can rebuild the world position without touching the depth buffer.
+	DirectX::XMFLOAT4X4 viewProj;
 	DirectX::XMFLOAT4 params;        // x: tan(fovX/2), y: tan(fovY/2)
 };
 
@@ -32,14 +35,37 @@ struct ShadowConstants
 	ShadowLightConstants light;
 	// Bit i set = BLAS geometry i is alpha tested (skirt, hair); shadow rays skip it.
 	DirectX::XMUINT4 alphaGeometryMask;
+	// x: area-light radius in world units (0 = hard shadow), y: frame index that drives the
+	// per-frame noise rotation, z/w: unused.
+	DirectX::XMFLOAT4 softShadowParams;
 };
 
-// Owns every GPU object the ray traced shadow pass needs: the ray tracing root signature,
-// the DXIL state object, the shader binding table, the camera/light constants, the
-// visibility render target, its descriptor heap and the composite pipeline.
+static_assert(sizeof(ShadowConstants) <= 256, "shadow constants must fit one 256-byte cbuffer");
+
+// Matches cbuffer DenoiseCB in shaders/rt_shadow_temporal.frag.hlsl and
+// shaders/rt_shadow_spatial.frag.hlsl. Shared by both passes.
+struct DenoiseConstants
+{
+	DirectX::XMFLOAT4X4 prevViewProj;   // previous frame view * projection (reprojection)
+	DirectX::XMFLOAT4X4 invViewProj;    // current inverse view * projection (unprojection)
+	// x: history weight (0.9 = ~10 frame window), y: relative depth tolerance for the
+	// reprojection test, z/w: unused (both passes index integer pixels, not UVs).
+	DirectX::XMFLOAT4 params;
+	// x: 1 when the history is usable this frame (0 discards it), y: spatial sigma for the
+	// bilateral weights, z/w: unused.
+	DirectX::XMFLOAT4 params2;
+};
+
+static_assert(sizeof(DenoiseConstants) <= 256, "denoise constants must fit one 256-byte cbuffer");
+
+// Owns every GPU object the ray traced shadow pass needs (stage 5 layout, all RGBA16F):
 //
-// Everything is released by the destructor, so a caller only has to own the object: no
-// manual Release(), no separate teardown order to remember.
+//   raw        <- raygen            (visibility, ndcZ, eye distance, hit flag)
+//   history[i] <- temporal pass     (accumulated visibility)
+//   resolved   <- spatial pass      (bilateral filtered visibility)
+//   HDR colour <- composite         (multiplies the scene by resolved.r)
+//
+// Everything is released by the destructor (or Release()), so a caller only owns the object.
 class RaytracingShadowPass
 {
 public:
@@ -53,7 +79,8 @@ public:
 	RaytracingShadowPass& operator=(RaytracingShadowPass&&) noexcept = default;
 
 	// `contentRoot` is the directory that holds shaders\rt_shadow.dxil (usually the cwd).
-	// Re-initialising with a different size rebuilds the off-screen target.
+	// Re-initialising with a different size rebuilds the off-screen targets and drops the
+	// temporal history (the resolution changed, so the old history is meaningless).
 	bool Initialize(ID3D12Device5* device5, ID3D12Device* device,
 		UINT width, UINT height, const std::string& contentRoot);
 
@@ -70,6 +97,9 @@ public:
 
 	void SetLight(const DirectX::XMFLOAT3& position, float strength);
 
+	// Radius of the spherical area light in world units. 0 restores the hard shadow.
+	void SetLightRadius(float radius);
+
 	// Bit i set = BLAS geometry i is alpha tested; shadow rays ignore those geometries.
 	void SetAlphaGeometryMask(UINT mask);
 
@@ -77,7 +107,8 @@ public:
 	// Goes to the composite pass as a root 32-bit constant, so it needs no rebuild.
 	void SetShadowStrength(float strength);
 
-	// Records the ray dispatch and the darkening composite into `commandList`.
+	// Records the ray dispatch, the temporal/spatial resolve and the darkening composite
+	// into `commandList`.
 	void Dispatch(ID3D12GraphicsCommandList4* commandList,
 		D3D12_GPU_VIRTUAL_ADDRESS tlasAddress, const D3D12_CPU_DESCRIPTOR_HANDLE& targetRtv);
 
@@ -86,40 +117,83 @@ private:
 	// views are created and bound by slot name, never by adding to a handle at the call site.
 	enum class DescriptorSlot : UINT
 	{
-		VisibilityUav = 0,   // RWTexture2D gVisibility : register(u0) -- written by the raygen
-		VisibilitySrv = 1,   // Texture2D gVisibility : register(t0)   -- sampled by the composite
+		RawUav = 0,        // RWTexture2D gRawOutput : register(u0)  -- written by the raygen
+		RawSrv = 1,        // Texture2D    gRaw       : register(t0)  -- read by temporal
+		HistorySrv0 = 2,   // Texture2D    gHistory   : register(t1)  -- read by temporal
+		HistorySrv1 = 3,
+		ResolvedSrv = 4,   // Texture2D    gResolved  : register(t0)  -- read by composite
+		Count
+	};
+
+	// Render target slots of mRtvHeap (history ping-pong + the spatial output).
+	enum class RenderTargetSlot : UINT
+	{
+		History0 = 0,
+		History1 = 1,
+		Resolved = 2,
 		Count
 	};
 
 	D3D12_CPU_DESCRIPTOR_HANDLE CpuDescriptor(DescriptorSlot slot) const;
 	D3D12_GPU_DESCRIPTOR_HANDLE GpuDescriptor(DescriptorSlot slot) const;
+	D3D12_CPU_DESCRIPTOR_HANDLE RenderTarget(RenderTargetSlot slot) const;
 
 	bool CreateTargets(ID3D12Device* device, UINT width, UINT height);
 	bool CreatePipelines(ID3D12Device5* device5, ID3D12Device* device, const std::string& contentRoot);
+	bool CreateDenoisePipelines(ID3D12Device* device, const std::string& contentRoot);
 	bool CreateCompositePipeline(ID3D12Device* device, const std::string& contentRoot);
 
+	// Transitions `resource` to `after`, updating `state`; does nothing when it already
+	// matches. Keeps the resource-state bookkeeping in one place.
+	void Transition(ID3D12GraphicsCommandList* commandList, ID3D12Resource* resource,
+		D3D12_RESOURCE_STATES& state, D3D12_RESOURCE_STATES after);
+
 	Microsoft::WRL::ComPtr<ID3D12RootSignature> mRootSignature;
+	Microsoft::WRL::ComPtr<ID3D12RootSignature> mDenoiseRootSignature;      // temporal (t0 + t1 + b0)
+	Microsoft::WRL::ComPtr<ID3D12RootSignature> mSpatialRootSignature;      // spatial  (t0 + b0)
 	Microsoft::WRL::ComPtr<ID3D12RootSignature> mCompositeRootSignature;
 	Microsoft::WRL::ComPtr<ID3D12StateObject> mStateObject;
 	Microsoft::WRL::ComPtr<ID3D12StateObjectProperties> mStateObjectProps;
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> mTemporalPipelineState;
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> mSpatialPipelineState;
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> mCompositePipelineState;
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> mHeap;
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> mRtvHeap;
 
 	D3D12ResourcePtr mSbtBuffer;
 	D3D12ResourcePtr mConstants;
-	D3D12ResourcePtr mVisibilityTarget;
-	D3D12_RESOURCE_STATES mVisibilityState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	D3D12ResourcePtr mDenoiseConstants;
+	D3D12ResourcePtr mRawTarget;
+	D3D12ResourcePtr mHistory[2];
+	D3D12ResourcePtr mResolvedTarget;
 
-	ShadowConstants* mMappedConstants = nullptr;
+	D3D12_RESOURCE_STATES mRawState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	D3D12_RESOURCE_STATES mHistoryState[2] = {
+		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+	D3D12_RESOURCE_STATES mResolvedState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
 	ShadowConstants mPendingConstants = {};
+	DenoiseConstants mPendingDenoise = {};
 
 	D3D12_GPU_VIRTUAL_ADDRESS mRayGenAddress = 0;
 	D3D12_GPU_VIRTUAL_ADDRESS mMissAddress = 0;
 	D3D12_GPU_VIRTUAL_ADDRESS mHitGroupAddress = 0;
 
+	// Reprojection state.
+	DirectX::XMFLOAT4X4 mPrevViewProj = {};
+	DirectX::XMFLOAT3 mPrevCameraPosition = {0.0f, 0.0f, 0.0f};
+	DirectX::XMFLOAT3 mPrevLightPosition = {0.0f, 0.0f, 0.0f};
+	bool mHasPreviousFrame = false;
+	UINT mHistoryIndex = 0;      // slot the temporal pass reads (last frame's result)
+	bool mHistoryValid = false;
+	UINT mFrameIndex = 0;
+
 	float mShadowStrength = 0.65f;
+	float mLightRadius = 0.15f;
 	UINT mWidth = 0;
 	UINT mHeight = 0;
 	UINT mDescriptorSize = 0;
+	UINT mRtvDescriptorSize = 0;
 	bool mReady = false;
 };

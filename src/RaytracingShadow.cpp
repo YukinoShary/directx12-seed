@@ -29,6 +29,14 @@ namespace
 	const UINT kMaxPayloadBytes = 12;
 	const UINT kMaxAttributeBytes = 8;   // two barycentrics
 
+	// Stage 5 tuning. The sample count lives in the raygen (kShadowSamples) because the
+	// sampling loop is [unroll]ed over a compile-time constant.
+	const float kCameraJumpThreshold = 0.5f;   // world units; a bigger move drops the history
+	const float kLightJumpThreshold = 0.05f;   // the penumbra changes as soon as the light moves
+	const float kHistoryWeight = 0.9f;        // ~10 frame exponential window
+	const float kDepthTolerance = 0.02f;      // relative disocclusion threshold
+	const float kSpatialSigma = 0.02f;        // bilateral falloff, relative to eye distance
+
 	bool ReadFileBytes(const std::wstring& path, std::vector<char>& bytes)
 	{
 		std::FILE* file = nullptr;
@@ -58,22 +66,32 @@ void RaytracingShadowPass::Release()
 {
 	mReady = false;
 
-	if (mMappedConstants && mConstants)
-	{
-		mConstants->Unmap(0, nullptr);
-		mMappedConstants = nullptr;
-	}
-
 	mConstants.reset();
 	mSbtBuffer.reset();
-	mVisibilityTarget.reset();
-	mVisibilityState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	mDenoiseConstants.reset();
+	mRawTarget.reset();
+	mHistory[0].reset();
+	mHistory[1].reset();
+	mResolvedTarget.reset();
+	mRawState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	mHistoryState[0] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	mHistoryState[1] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	mResolvedState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	mHistoryValid = false;
+	mHistoryIndex = 0;
+	mHasPreviousFrame = false;
+	mFrameIndex = 0;
 
 	mHeap.Reset();
+	mRtvHeap.Reset();
 	mCompositePipelineState.Reset();
+	mSpatialPipelineState.Reset();
+	mTemporalPipelineState.Reset();
 	mStateObjectProps.Reset();
 	mStateObject.Reset();
 	mCompositeRootSignature.Reset();
+	mDenoiseRootSignature.Reset();
+	mSpatialRootSignature.Reset();
 	mRootSignature.Reset();
 
 	mRayGenAddress = 0;
@@ -119,6 +137,13 @@ bool RaytracingShadowPass::Initialize(ID3D12Device5* device5, ID3D12Device* devi
 		return false;
 	}
 
+	if (!CreateDenoisePipelines(device, contentRoot))
+	{
+		printf("[RT] shadow pass: could not create the denoise pipelines\n");
+		Release();
+		return false;
+	}
+
 	mWidth = width;
 	mHeight = height;
 	mReady = true;
@@ -142,33 +167,92 @@ D3D12_GPU_DESCRIPTOR_HANDLE RaytracingShadowPass::GpuDescriptor(DescriptorSlot s
 	return handle;
 }
 
+D3D12_CPU_DESCRIPTOR_HANDLE RaytracingShadowPass::RenderTarget(RenderTargetSlot slot) const
+{
+	D3D12_CPU_DESCRIPTOR_HANDLE handle = mRtvHeap->GetCPUDescriptorHandleForHeapStart();
+	handle.ptr += static_cast<SIZE_T>(slot) * mRtvDescriptorSize;
+	return handle;
+}
+
+void RaytracingShadowPass::Transition(ID3D12GraphicsCommandList* commandList,
+	ID3D12Resource* resource, D3D12_RESOURCE_STATES& state, D3D12_RESOURCE_STATES after)
+{
+	if (resource == nullptr || state == after)
+	{
+		return;
+	}
+
+	D3D12_RESOURCE_BARRIER barrier = {};
+	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+	barrier.Transition.pResource = resource;
+	barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+	barrier.Transition.StateBefore = state;
+	barrier.Transition.StateAfter = after;
+	commandList->ResourceBarrier(1, &barrier);
+	state = after;
+}
+
 bool RaytracingShadowPass::CreateTargets(ID3D12Device* device, UINT width, UINT height)
 {
 	D3D12_HEAP_PROPERTIES heapProperties = {};
 	heapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
 
-	D3D12_RESOURCE_DESC description = {};
-	description.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-	description.Width = width;
-	description.Height = height;
-	description.DepthOrArraySize = 1;
-	description.MipLevels = 1;
-	description.Format = kVisibilityFormat;
-	description.SampleDesc.Count = 1;
-	description.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-	description.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+	// Four full-resolution RGBA16F targets: raw (raygen), two history buffers (ping-pong)
+	// and the resolved output. Only the raw one is written as a UAV; the other three are
+	// render targets of the resolve passes, so they do not need the UAV flag.
+	const auto createTarget = [&](const wchar_t* name, bool allowUav, bool allowRenderTarget,
+		D3D12ResourcePtr& out) -> bool
+	{
+		D3D12_RESOURCE_DESC description = {};
+		description.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+		description.Width = width;
+		description.Height = height;
+		description.DepthOrArraySize = 1;
+		description.MipLevels = 1;
+		description.Format = kVisibilityFormat;
+		description.SampleDesc.Count = 1;
+		description.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+		// ALLOW_RENDER_TARGET is mandatory for the resolve passes: a resource created without
+		// it cannot back an RTV, and the debug layer turns that into a device removal.
+		description.Flags = D3D12_RESOURCE_FLAG_NONE;
+		if (allowUav)
+		{
+			description.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+		}
+		if (allowRenderTarget)
+		{
+			description.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+		}
 
-	ID3D12Resource* rawTarget = nullptr;
-	if (FAILED(device->CreateCommittedResource(&heapProperties, D3D12_HEAP_FLAG_NONE,
-			&description, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
-			IID_PPV_ARGS(&rawTarget))))
+		ID3D12Resource* resource = nullptr;
+		if (FAILED(device->CreateCommittedResource(&heapProperties, D3D12_HEAP_FLAG_NONE,
+				&description, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+				IID_PPV_ARGS(&resource))))
+		{
+			return false;
+		}
+		resource->SetName(name);
+		out.reset(resource);
+		return true;
+	};
+
+	if (!createTarget(L"RT shadow raw", true, false, mRawTarget) ||
+		!createTarget(L"RT shadow history 0", false, true, mHistory[0]) ||
+		!createTarget(L"RT shadow history 1", false, true, mHistory[1]) ||
+		!createTarget(L"RT shadow resolved", false, true, mResolvedTarget))
 	{
 		return false;
 	}
-	rawTarget->SetName(L"RT shadow visibility");
-	mVisibilityTarget.reset(rawTarget);
-	mVisibilityState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
+	mRawState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	mHistoryState[0] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	mHistoryState[1] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	mResolvedState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
+	// Descriptor heaps: the shader-visible one holds the UAV + four SRVs, the RTV heap the
+	// three render targets. Keeping them separate means the RTV handles never end up in a
+	// shader-visible heap, which D3D12 rejects.
 	D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
 	heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
 	heapDesc.NumDescriptors = static_cast<UINT>(DescriptorSlot::Count);
@@ -178,13 +262,23 @@ bool RaytracingShadowPass::CreateTargets(ID3D12Device* device, UINT width, UINT 
 		return false;
 	}
 
+	D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc = {};
+	rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+	rtvHeapDesc.NumDescriptors = static_cast<UINT>(RenderTargetSlot::Count);
+	rtvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+	if (FAILED(device->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&mRtvHeap))))
+	{
+		return false;
+	}
+
 	mDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	mRtvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 
 	D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
 	uavDesc.Format = kVisibilityFormat;
 	uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-	device->CreateUnorderedAccessView(mVisibilityTarget.get(), nullptr, &uavDesc,
-		CpuDescriptor(DescriptorSlot::VisibilityUav));
+	device->CreateUnorderedAccessView(mRawTarget.get(), nullptr, &uavDesc,
+		CpuDescriptor(DescriptorSlot::RawUav));
 
 	D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
 	srvDesc.Format = kVisibilityFormat;
@@ -192,8 +286,18 @@ bool RaytracingShadowPass::CreateTargets(ID3D12Device* device, UINT width, UINT 
 	srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 	srvDesc.Texture2D.MipLevels = 1;
 
-	device->CreateShaderResourceView(mVisibilityTarget.get(), &srvDesc,
-		CpuDescriptor(DescriptorSlot::VisibilitySrv));
+	device->CreateShaderResourceView(mRawTarget.get(), &srvDesc,
+		CpuDescriptor(DescriptorSlot::RawSrv));
+	device->CreateShaderResourceView(mHistory[0].get(), &srvDesc,
+		CpuDescriptor(DescriptorSlot::HistorySrv0));
+	device->CreateShaderResourceView(mHistory[1].get(), &srvDesc,
+		CpuDescriptor(DescriptorSlot::HistorySrv1));
+	device->CreateShaderResourceView(mResolvedTarget.get(), &srvDesc,
+		CpuDescriptor(DescriptorSlot::ResolvedSrv));
+
+	device->CreateRenderTargetView(mHistory[0].get(), nullptr, RenderTarget(RenderTargetSlot::History0));
+	device->CreateRenderTargetView(mHistory[1].get(), nullptr, RenderTarget(RenderTargetSlot::History1));
+	device->CreateRenderTargetView(mResolvedTarget.get(), nullptr, RenderTarget(RenderTargetSlot::Resolved));
 
 	return true;
 }
@@ -262,10 +366,11 @@ bool RaytracingShadowPass::CreatePipelines(ID3D12Device5* device5, ID3D12Device*
 			printf("[RT] shadow pass: root signature serialisation failed\n");
 			return false;
 		}
-		if (FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(),
-				blob->GetBufferSize(), IID_PPV_ARGS(&mRootSignature))))
+		const HRESULT rootSignatureHr = device->CreateRootSignature(0, blob->GetBufferPointer(),
+				blob->GetBufferSize(), IID_PPV_ARGS(&mRootSignature));
+		if (FAILED(rootSignatureHr))
 		{
-			printf("[RT] shadow pass: could not create the root signature\n");
+			printf("[RT] shadow pass: could not create the root signature (hr=0x%08X)\n", static_cast<unsigned>(rootSignatureHr));
 			return false;
 		}
 	}
@@ -385,11 +490,159 @@ bool RaytracingShadowPass::CreatePipelines(ID3D12Device5* device5, ID3D12Device*
 		return false;
 	}
 
-	if (FAILED(mConstants->Map(0, nullptr, reinterpret_cast<void**>(&mMappedConstants))))
+
+	// The denoise passes read their constants through a root CBV, same as the raygen. It is
+	// a separate buffer so the temporal/spatial data never races the ray dispatch upload.
+	mDenoiseConstants = AccelerationStructure::CreateGpuBuffer(device, kConstantBufferBytes,
+		D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ,
+		L"RT shadow denoise constants", D3D12_HEAP_TYPE_UPLOAD);
+	if (!mDenoiseConstants)
 	{
 		return false;
 	}
-	memcpy(mMappedConstants, &mPendingConstants, sizeof(ShadowConstants));
+
+	return true;
+}
+
+bool RaytracingShadowPass::CreateDenoisePipelines(ID3D12Device* device, const std::string& contentRoot)
+{
+	// ---- root signatures ----
+	// The temporal pass reads two SRVs (t0 raw, t1 history) and one CBV (b0); the spatial pass
+	// only reads one (t0). Building both from the same helper keeps the sampler and the CBV
+	// layout identical, and stops the spatial pass from having to bind a descriptor it never
+	// reads just to satisfy the temporal layout.
+	const auto createDenoiseRootSignature = [&](UINT srvTableCount,
+		ComPtr<ID3D12RootSignature>& out) -> bool
+	{
+		D3D12_DESCRIPTOR_RANGE1 ranges[2] = {};
+		D3D12_ROOT_PARAMETER1 parameters[3] = {};
+
+		for (UINT i = 0; i < srvTableCount; ++i)
+		{
+			ranges[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+			ranges[i].NumDescriptors = 1;
+			ranges[i].BaseShaderRegister = i;
+			ranges[i].RegisterSpace = 0;
+			ranges[i].Flags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
+			ranges[i].OffsetInDescriptorsFromTableStart = 0;
+
+			parameters[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+			parameters[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+			parameters[i].DescriptorTable.NumDescriptorRanges = 1;
+			parameters[i].DescriptorTable.pDescriptorRanges = &ranges[i];
+		}
+
+		D3D12_ROOT_PARAMETER1& cbv = parameters[srvTableCount];
+		cbv.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+		cbv.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		cbv.Descriptor.ShaderRegister = 0;
+		cbv.Descriptor.RegisterSpace = 0;
+		cbv.Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_NONE;
+
+		D3D12_STATIC_SAMPLER_DESC sampler = {};
+		sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+		sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+		sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+		sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+		sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+		sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+		sampler.MinLOD = 0.0f;
+		sampler.MaxLOD = D3D12_FLOAT32_MAX;
+		sampler.ShaderRegister = 0;
+		sampler.RegisterSpace = 0;
+		sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+		D3D12_ROOT_SIGNATURE_DESC1 signatureDesc = {};
+		signatureDesc.NumParameters = srvTableCount + 1;
+		signatureDesc.pParameters = parameters;
+		signatureDesc.NumStaticSamplers = 1;
+		signatureDesc.pStaticSamplers = &sampler;
+		signatureDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+
+		D3D12_VERSIONED_ROOT_SIGNATURE_DESC versioned = {};
+		versioned.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+		versioned.Desc_1_1 = signatureDesc;
+
+		ComPtr<ID3DBlob> blob;
+		ComPtr<ID3DBlob> error;
+		if (FAILED(D3D12SerializeVersionedRootSignature(&versioned, blob.GetAddressOf(),
+			error.ReleaseAndGetAddressOf())))
+		{
+			printf("[RT] shadow pass: denoise root signature serialisation failed\n");
+			return false;
+		}
+		return SUCCEEDED(device->CreateRootSignature(0, blob->GetBufferPointer(),
+			blob->GetBufferSize(), IID_PPV_ARGS(out.GetAddressOf())));
+	};
+
+	if (!createDenoiseRootSignature(2, mDenoiseRootSignature) ||
+	!createDenoiseRootSignature(1, mSpatialRootSignature))
+	{
+		printf("[RT] shadow pass: could not create the denoise root signatures\n");
+		return false;
+	}
+
+	const std::wstring root(contentRoot.begin(), contentRoot.end());
+	const std::wstring vertexPath = root + L"\\shaders\\fullscreen.vert.hlsl";
+	const std::wstring temporalPath = root + L"\\shaders\\rt_shadow_temporal.frag.hlsl";
+	const std::wstring spatialPath = root + L"\\shaders\\rt_shadow_spatial.frag.hlsl";
+
+#if defined(_DEBUG)
+	const UINT compileFlags = D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
+#else
+	const UINT compileFlags = 0;
+#endif
+
+	ComPtr<ID3DBlob> vertexBlob;
+	ComPtr<ID3DBlob> temporalBlob;
+	ComPtr<ID3DBlob> spatialBlob;
+	ComPtr<ID3DBlob> ignored;
+	if (FAILED(D3DCompileFromFile(vertexPath.c_str(), nullptr, nullptr, "main", "vs_5_0",
+			compileFlags, 0, vertexBlob.GetAddressOf(), ignored.ReleaseAndGetAddressOf())) ||
+		FAILED(D3DCompileFromFile(temporalPath.c_str(), nullptr, nullptr, "main", "ps_5_0",
+			compileFlags, 0, temporalBlob.GetAddressOf(), ignored.ReleaseAndGetAddressOf())) ||
+		FAILED(D3DCompileFromFile(spatialPath.c_str(), nullptr, nullptr, "main", "ps_5_0",
+			compileFlags, 0, spatialBlob.GetAddressOf(), ignored.ReleaseAndGetAddressOf())))
+	{
+		printf("[RT] shadow pass: could not compile the denoise shaders\n");
+		return false;
+	}
+
+	const auto createPipeline = [&](ID3DBlob* pixelBlob, ID3D12RootSignature* rootSignature,
+		ID3D12PipelineState** out) -> bool
+	{
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC description = {};
+		description.pRootSignature = rootSignature;
+		description.VS = { vertexBlob->GetBufferPointer(), vertexBlob->GetBufferSize() };
+		description.PS = { pixelBlob->GetBufferPointer(), pixelBlob->GetBufferSize() };
+		description.BlendState = {};
+		description.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+
+		description.RasterizerState = {};
+		description.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		description.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		description.RasterizerState.DepthClipEnable = TRUE;
+
+		description.DepthStencilState.DepthEnable = FALSE;
+		description.DepthStencilState.StencilEnable = FALSE;
+
+		description.SampleMask = UINT_MAX;
+		description.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		description.NumRenderTargets = 1;
+		description.RTVFormats[0] = kVisibilityFormat;
+		description.SampleDesc.Count = 1;
+
+		return SUCCEEDED(device->CreateGraphicsPipelineState(&description, IID_PPV_ARGS(out)));
+	};
+
+	if (!createPipeline(temporalBlob.Get(), mDenoiseRootSignature.Get(),
+		mTemporalPipelineState.GetAddressOf()) ||
+	!createPipeline(spatialBlob.Get(), mSpatialRootSignature.Get(),
+		mSpatialPipelineState.GetAddressOf()))
+	{
+		printf("[RT] shadow pass: could not create the denoise pipeline states\n");
+		return false;
+	}
 
 	return true;
 }
@@ -529,7 +782,16 @@ void RaytracingShadowPass::SetCamera(const DirectX::XMFLOAT3& eye,
 	DirectX::XMStoreFloat4x4(&inverse, DirectX::XMMatrixInverse(nullptr, vp));
 	mPendingConstants.camera.invViewProj = inverse;
 
+	// The temporal pass rebuilds the world position from the *stored* NDC z, so the raygen
+	// needs the forward matrix too.
+	mPendingConstants.camera.viewProj = viewProjection;
+
 	mPendingConstants.camera.params = { tanHalfFovX, tanHalfFovY, 0.0f, 0.0f };
+}
+
+void RaytracingShadowPass::SetLightRadius(float radius)
+{
+	mLightRadius = (radius < 0.0f) ? 0.0f : radius;
 }
 
 void RaytracingShadowPass::SetLight(const DirectX::XMFLOAT3& position, float strength)
@@ -556,44 +818,70 @@ void RaytracingShadowPass::Dispatch(ID3D12GraphicsCommandList4* commandList,
 		return;
 	}
 
-	// 1) Upload the constants recorded since the previous frame. The buffer is mapped for
+	// 0) Decide whether last frame's history can still be reprojected. A camera or light
+	//    jump means the old visibility belongs to another view, so it is dropped for one
+	//    frame instead of smearing across the screen.
+	const float cameraDx = mPendingConstants.camera.position.x - mPrevCameraPosition.x;
+	const float cameraDy = mPendingConstants.camera.position.y - mPrevCameraPosition.y;
+	const float cameraDz = mPendingConstants.camera.position.z - mPrevCameraPosition.z;
+	const float lightDx = mPendingConstants.light.position.x - mPrevLightPosition.x;
+	const float lightDy = mPendingConstants.light.position.y - mPrevLightPosition.y;
+	const float lightDz = mPendingConstants.light.position.z - mPrevLightPosition.z;
+
+	const bool cameraJump =
+		(cameraDx * cameraDx + cameraDy * cameraDy + cameraDz * cameraDz) >
+		(kCameraJumpThreshold * kCameraJumpThreshold);
+	const bool lightJump =
+		(lightDx * lightDx + lightDy * lightDy + lightDz * lightDz) >
+		(kLightJumpThreshold * kLightJumpThreshold);
+	const bool historyUsable = mHistoryValid && mHasPreviousFrame && !cameraJump && !lightJump;
+
+	// The sample count is not uploaded: the raygen unrolls kShadowSamples instead, so this
+	// is {radius, frame index, unused, unused}.
+	mPendingConstants.softShadowParams = {
+		mLightRadius, static_cast<float>(mFrameIndex % 64u), 0.0f, 0.0f};
+
+	mPendingDenoise.prevViewProj = mPrevViewProj;
+	mPendingDenoise.invViewProj = mPendingConstants.camera.invViewProj;
+	mPendingDenoise.params = {kHistoryWeight, kDepthTolerance, 0.0f, 0.0f};
+	mPendingDenoise.params2 = {historyUsable ? 1.0f : 0.0f, kSpatialSigma, 0.0f, 0.0f};
+
+	// 1) Upload the constants recorded since the previous frame. The buffers are mapped for
 	//    the duration of the write only: a persistent mapped pointer would silently write
-	//    into a released allocation if the buffer is ever recreated, which froze the
-	//    shadow camera at whatever it was when the pass was initialised.
+	//    into a released allocation if the buffer is ever recreated.
+	const D3D12_RANGE written = {0, sizeof(ShadowConstants)};
 	if (mConstants)
 	{
 		void* mapped = nullptr;
-		const D3D12_RANGE written = { 0, sizeof(ShadowConstants) };
 		if (SUCCEEDED(mConstants->Map(0, &written, &mapped)) && mapped)
 		{
 			memcpy(mapped, &mPendingConstants, sizeof(ShadowConstants));
-			const D3D12_RANGE none = { 0, 0 };
+			const D3D12_RANGE none = {0, 0};
 			mConstants->Unmap(0, &none);
 		}
 	}
-
-	// 2) The visibility target is written as a UAV.
-	if (mVisibilityState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+	if (mDenoiseConstants)
 	{
-		D3D12_RESOURCE_BARRIER barrier = {};
-		barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-		barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-		barrier.Transition.pResource = mVisibilityTarget.get();
-		barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-		barrier.Transition.StateBefore = mVisibilityState;
-		barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-		commandList->ResourceBarrier(1, &barrier);
-		mVisibilityState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+		void* mapped = nullptr;
+		if (SUCCEEDED(mDenoiseConstants->Map(0, &written, &mapped)) && mapped)
+		{
+			memcpy(mapped, &mPendingDenoise, sizeof(DenoiseConstants));
+			const D3D12_RANGE none = {0, 0};
+			mDenoiseConstants->Unmap(0, &none);
+		}
 	}
 
-	// 3) Dispatch one primary ray (and one shadow ray) per pixel.
-	ID3D12DescriptorHeap* heaps[] = { mHeap.Get() };
+	// 2) Ray dispatch: one primary ray and kShadowSamples shadow rays per pixel, written to
+	//    the raw target as a UAV.
+	Transition(commandList, mRawTarget.get(), mRawState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+	ID3D12DescriptorHeap* heaps[] = {mHeap.Get()};
 	commandList->SetDescriptorHeaps(1, heaps);
 
 	commandList->SetComputeRootSignature(mRootSignature.Get());
 	commandList->SetComputeRootConstantBufferView(0, mConstants->GetGPUVirtualAddress());
 	commandList->SetComputeRootShaderResourceView(1, tlasAddress);
-	commandList->SetComputeRootDescriptorTable(2, GpuDescriptor(DescriptorSlot::VisibilityUav));
+	commandList->SetComputeRootDescriptorTable(2, GpuDescriptor(DescriptorSlot::RawUav));
 
 	commandList->SetPipelineState1(mStateObject.Get());
 
@@ -615,22 +903,17 @@ void RaytracingShadowPass::Dispatch(ID3D12GraphicsCommandList4* commandList,
 
 	commandList->DispatchRays(&dispatch);
 
-	// 4) The composite reads the visibility mask as a shader resource.
-	{
-		D3D12_RESOURCE_BARRIER barrier = {};
-		barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-		barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-		barrier.Transition.pResource = mVisibilityTarget.get();
-		barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-		barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-		barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-		commandList->ResourceBarrier(1, &barrier);
-		mVisibilityState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-	}
+	// 3) Temporal resolve: raw + previous history -> history[write]. The ping-pong index
+	//    moves forward every frame, so the buffer written this frame becomes the one read
+	//    next frame.
+	Transition(commandList, mRawTarget.get(), mRawState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
-	// 5) Darken the HDR target where the surface is occluded. The pixel shader returns
-	//    black with alpha = occluded fraction, so SRC_ALPHA/INV_SRC_ALPHA multiplies the
-	//    scene by the visibility factor without ever reading the target itself.
+	const UINT readIndex = mHistoryIndex;
+	const UINT writeIndex = mHistoryIndex ^ 1u;
+
+	Transition(commandList, mHistory[writeIndex].get(), mHistoryState[writeIndex],
+		D3D12_RESOURCE_STATE_RENDER_TARGET);
+
 	D3D12_VIEWPORT viewport = {};
 	viewport.Width = static_cast<float>(mWidth);
 	viewport.Height = static_cast<float>(mHeight);
@@ -642,16 +925,64 @@ void RaytracingShadowPass::Dispatch(ID3D12GraphicsCommandList4* commandList,
 
 	commandList->RSSetViewports(1, &viewport);
 	commandList->RSSetScissorRects(1, &scissor);
+
+	D3D12_CPU_DESCRIPTOR_HANDLE historyRtv =
+		RenderTarget(writeIndex == 0u ? RenderTargetSlot::History0 : RenderTargetSlot::History1);
+	commandList->OMSetRenderTargets(1, &historyRtv, FALSE, nullptr);
+
+	commandList->SetGraphicsRootSignature(mDenoiseRootSignature.Get());
+	commandList->SetGraphicsRootDescriptorTable(0, GpuDescriptor(DescriptorSlot::RawSrv));
+	commandList->SetGraphicsRootDescriptorTable(1,
+		GpuDescriptor(readIndex == 0u ? DescriptorSlot::HistorySrv0 : DescriptorSlot::HistorySrv1));
+	commandList->SetGraphicsRootConstantBufferView(2, mDenoiseConstants->GetGPUVirtualAddress());
+
+	commandList->SetPipelineState(mTemporalPipelineState.Get());
+	commandList->DrawInstanced(3, 1, 0, 0);
+
+	// 4) Spatial resolve: the just-written history -> resolved. The spatial pass has its own
+	//    root signature (one SRV table + one CBV), so there is no unused table to satisfy.
+	Transition(commandList, mHistory[writeIndex].get(), mHistoryState[writeIndex],
+		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+	Transition(commandList, mResolvedTarget.get(), mResolvedState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_CPU_DESCRIPTOR_HANDLE resolvedRtv = RenderTarget(RenderTargetSlot::Resolved);
+	commandList->OMSetRenderTargets(1, &resolvedRtv, FALSE, nullptr);
+
+	commandList->SetGraphicsRootSignature(mSpatialRootSignature.Get());
+	commandList->SetGraphicsRootDescriptorTable(0,
+		GpuDescriptor(writeIndex == 0u ? DescriptorSlot::HistorySrv0 : DescriptorSlot::HistorySrv1));
+	commandList->SetGraphicsRootConstantBufferView(1, mDenoiseConstants->GetGPUVirtualAddress());
+
+	commandList->SetPipelineState(mSpatialPipelineState.Get());
+	commandList->DrawInstanced(3, 1, 0, 0);
+
+	Transition(commandList, mResolvedTarget.get(), mResolvedState,
+		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+	// 5) Darken the HDR target where the surface is occluded. The pixel shader returns
+	//    black with alpha = occluded fraction, so SRC_ALPHA/INV_SRC_ALPHA multiplies the
+	//    scene by the visibility factor without ever reading the target itself.
 	commandList->OMSetRenderTargets(1, &targetRtv, FALSE, nullptr);
 
 	commandList->SetPipelineState(mCompositePipelineState.Get());
 	commandList->SetGraphicsRootSignature(mCompositeRootSignature.Get());
 
-	commandList->SetGraphicsRootDescriptorTable(0, GpuDescriptor(DescriptorSlot::VisibilitySrv));
+	commandList->SetGraphicsRootDescriptorTable(0, GpuDescriptor(DescriptorSlot::ResolvedSrv));
 
 	UINT strengthBits = 0;
 	std::memcpy(&strengthBits, &mShadowStrength, sizeof(strengthBits));
 	commandList->SetGraphicsRoot32BitConstant(1, strengthBits, 0);
 
 	commandList->DrawInstanced(3, 1, 0, 0);
+
+	// 6) Book-keeping for the next frame's reprojection.
+	mHistoryIndex = writeIndex;
+	mHistoryValid = true;
+	mHasPreviousFrame = true;
+	mPrevViewProj = mPendingConstants.camera.viewProj;
+	mPrevCameraPosition = {mPendingConstants.camera.position.x,
+		mPendingConstants.camera.position.y, mPendingConstants.camera.position.z};
+	mPrevLightPosition = {mPendingConstants.light.position.x,
+		mPendingConstants.light.position.y, mPendingConstants.light.position.z};
+	mFrameIndex += 1u;
 }

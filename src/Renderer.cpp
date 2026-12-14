@@ -40,7 +40,6 @@ Renderer::Renderer(xwin::Window& window)
     // Resources
     mUniformBuffer = nullptr;
     mMaterialBuffer = nullptr;
-    mPointLightBuffer = nullptr;
     mUniformBufferHeap = nullptr;
     mSphereBaseIndex = 0;
     mMappedUniformBuffer = nullptr;
@@ -475,7 +474,7 @@ void Renderer::initializeResources()
         samplerDesc.RegisterSpace = 0;
         samplerDesc.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
-        D3D12_ROOT_PARAMETER1 rootParameters[6] = {};
+        D3D12_ROOT_PARAMETER1 rootParameters[5] = {};
         rootParameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         rootParameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         rootParameters[0].Descriptor.ShaderRegister = 0;
@@ -488,29 +487,23 @@ void Renderer::initializeResources()
         rootParameters[1].Descriptor.RegisterSpace = 0;
         rootParameters[1].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_NONE;
 
-        rootParameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        rootParameters[2].ParameterType =
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         rootParameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        rootParameters[2].Descriptor.ShaderRegister = 16;
-        rootParameters[2].Descriptor.RegisterSpace = 0;
-        rootParameters[2].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_NONE;
+        rootParameters[2].DescriptorTable.NumDescriptorRanges = 1;
+        rootParameters[2].DescriptorTable.pDescriptorRanges = &srvRange;
 
         rootParameters[3].ParameterType =
             D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         rootParameters[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         rootParameters[3].DescriptorTable.NumDescriptorRanges = 1;
-        rootParameters[3].DescriptorTable.pDescriptorRanges = &srvRange;
+        rootParameters[3].DescriptorTable.pDescriptorRanges = &sphereRange;
 
         rootParameters[4].ParameterType =
             D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         rootParameters[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         rootParameters[4].DescriptorTable.NumDescriptorRanges = 1;
-        rootParameters[4].DescriptorTable.pDescriptorRanges = &sphereRange;
-
-        rootParameters[5].ParameterType =
-            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        rootParameters[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        rootParameters[5].DescriptorTable.NumDescriptorRanges = 1;
-        rootParameters[5].DescriptorTable.pDescriptorRanges = &aoRange;
+        rootParameters[4].DescriptorTable.pDescriptorRanges = &aoRange;
 
         D3D12_VERSIONED_ROOT_SIGNATURE_DESC rootSignatureDesc;
         rootSignatureDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
@@ -771,62 +764,6 @@ void Renderer::initializeResources()
         memcpy(mMappedUniformBuffer, &uboVS, sizeof(uboVS));
         mUniformBuffer->Unmap(0, nullptr);
 
-        constexpr UINT kPointLightCount = 4;
-        DirectX12Seed::Light::PointLight pointLights[kPointLightCount] = {};
-        // Key light: upper front-right, warm.
-        pointLights[0].position = {2.0f, 3.6f, 2.2f};
-        pointLights[0].Range = 14.0f;
-        pointLights[0].color = {1.0f, 0.97f, 0.93f};
-        pointLights[0].Intensity = 3.2f;
-
-        // Fill light: opposite side, cool and weak.
-        pointLights[1].position = {-2.4f, 2.8f, -2.6f};
-        pointLights[1].Range = 10.0f;
-        pointLights[1].color = {0.72f, 0.80f, 1.0f};
-        pointLights[1].Intensity = 1.7f;
-
-        D3D12_RESOURCE_DESC pointLightBufferDesc = {};
-        pointLightBufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        pointLightBufferDesc.Alignment = 0;
-        pointLightBufferDesc.Width = sizeof(pointLights);
-        pointLightBufferDesc.Height = 1;
-        pointLightBufferDesc.DepthOrArraySize = 1;
-        pointLightBufferDesc.MipLevels = 1;
-        pointLightBufferDesc.Format = DXGI_FORMAT_UNKNOWN;
-        pointLightBufferDesc.SampleDesc.Count = 1;
-        pointLightBufferDesc.SampleDesc.Quality = 0;
-        pointLightBufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        pointLightBufferDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-
-        ThrowIfFailed(mDevice->CreateCommittedResource(
-            &heapProps, D3D12_HEAP_FLAG_NONE, &pointLightBufferDesc,
-            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-            IID_PPV_ARGS(&mPointLightBuffer)));
-
-        UINT8* pPointLightDataBegin = nullptr;
-        ThrowIfFailed(mPointLightBuffer->Map(
-            0, &readRange, reinterpret_cast<void**>(&pPointLightDataBegin)));
-        memcpy(pPointLightDataBegin, pointLights, sizeof(pointLights));
-        mPointLightBuffer->Unmap(0, nullptr);
-
-        D3D12_SHADER_RESOURCE_VIEW_DESC pointLightSrvDesc = {};
-        pointLightSrvDesc.Shader4ComponentMapping =
-            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        pointLightSrvDesc.Format = DXGI_FORMAT_UNKNOWN;
-        pointLightSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-        pointLightSrvDesc.Buffer.FirstElement = 0;
-        pointLightSrvDesc.Buffer.NumElements = kPointLightCount;
-        pointLightSrvDesc.Buffer.StructureByteStride =
-            sizeof(DirectX12Seed::Light::PointLight);
-        pointLightSrvDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
-
-        D3D12_CPU_DESCRIPTOR_HANDLE srvHandle(
-            mUniformBufferHeap->GetCPUDescriptorHandleForHeapStart());
-        srvHandle.ptr += static_cast<SIZE_T>(mCbvSrvDescriptorSize) * 2;
-
-        mDevice->CreateShaderResourceView(mPointLightBuffer,
-                                          &pointLightSrvDesc, srvHandle);
-
         D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
         psoDesc.InputLayout = {
             inputElementDescs.data(),
@@ -1064,7 +1001,13 @@ void Renderer::initializeResources()
         mShadowPass.SetAlphaGeometryMask(alphaMask);
 
         // How much a fully occluded pixel loses: 0 = no shadow, 1 = black.
-        mShadowPass.SetShadowStrength(0.65f);        printf("[RT] shadow: %u alpha geometry(s) excluded from shadow casting\n", alphaCount);
+        mShadowPass.SetShadowStrength(0.65f);
+
+        // Spherical area light radius in world units: 0 restores the hard shadow. Larger values
+        // widen the penumbra and give the denoiser more noise to remove.
+        mShadowPass.SetLightRadius(0.15f);
+
+        printf("[RT] shadow: %u alpha geometry(s) excluded from shadow casting\n", alphaCount);
     }
     // Command lists are created in the recording state, but there is nothing
     // to record yet. The main loop expects it to be closed, so close it now.
@@ -1255,15 +1198,13 @@ void Renderer::setupCommands()
     if (texHeap)
     {
         mCommandList->SetGraphicsRootDescriptorTable(
-            3, texHeap->GetGPUDescriptorHandleForHeapStart());
+            2, texHeap->GetGPUDescriptorHandleForHeapStart());
     }
 
     mCommandList->SetGraphicsRootConstantBufferView(
         0, mUniformBuffer->GetGPUVirtualAddress());
     mCommandList->SetGraphicsRootConstantBufferView(
         1, mMaterialBuffer->GetGPUVirtualAddress());
-    mCommandList->SetGraphicsRootShaderResourceView(
-        2, mPointLightBuffer->GetGPUVirtualAddress());
 
     // The scene renders into the HDR target; a tonemap pass resolves it to the back buffer.
     if (mHdrState != D3D12_RESOURCE_STATE_RENDER_TARGET)
@@ -1438,13 +1379,13 @@ void Renderer::setupCommands()
                     mModel.GetGpuTextureHandle(mSphereBaseIndex + sphereIndex);
                 if (sphereHandle.ptr != 0)
                 {
-                    mCommandList->SetGraphicsRootDescriptorTable(4, sphereHandle);
+                    mCommandList->SetGraphicsRootDescriptorTable(3, sphereHandle);
                 }
             }
 
             if (diffuseHandle.ptr != 0)
             {
-                mCommandList->SetGraphicsRootDescriptorTable(3, diffuseHandle);
+                mCommandList->SetGraphicsRootDescriptorTable(2, diffuseHandle);
             }
 
             // Baked AO (t2). Bind a valid descriptor even when the material has none;
@@ -1465,7 +1406,7 @@ void Renderer::setupCommands()
                 }
                 if (aoHandle.ptr != 0)
                 {
-                    mCommandList->SetGraphicsRootDescriptorTable(5, aoHandle);
+                    mCommandList->SetGraphicsRootDescriptorTable(4, aoHandle);
                 }
             }
 

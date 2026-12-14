@@ -18,7 +18,6 @@
 #include <vector>
 
 #include <direct.h>
-#include "../build/Light.h"
 
 // Common Utils
 
@@ -168,7 +167,6 @@ class Renderer
 
     ID3D12Resource* mUniformBuffer;
     ID3D12Resource* mMaterialBuffer;
-    ID3D12Resource* mPointLightBuffer;
     ID3D12DescriptorHeap* mUniformBufferHeap;
     UINT mSphereBaseIndex;
     std::map<std::string, UINT> mSphereTextureIndex;
