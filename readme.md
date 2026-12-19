@@ -1,68 +1,106 @@
-![Cover Art](https://alain.xyz/blog/raw-directx12/assets/cover.jpg)
+# DirectX 12 Shader Playground
 
-# DirectX 12 Seed
+A personal DirectX 12 / HLSL shader playground built on top of
+[DirectX 12 Seed](https://github.com/alaingalvan/directx12-seed). It is a small,
+DXR-focused renderer where I implement and test rendering techniques one stage at a time.
+Personal work in progress, not a production renderer.
 
-[![cmake-img]][cmake-url]
-[![License][license-img]][license-url]
+## Stages
 
-A DirectX 12 repo you can use to get started with your own renderer.
+| Stage | Topic | Status |
+| --- | --- | --- |
+| 0 | DXR-capable device and command-list probe | Done |
+| 1 | Expose the model's per-subset geometry | Done |
+| 2 | Bottom-level acceleration structures (BLAS) | Done |
+| 3 | Top-level acceleration structure (TLAS) and ray generation | Done |
+| 4 | Ray-traced hard shadows and screen-space shadow composite | Done |
+| 4.5 | Shadow refinements: alpha-tested geometry, runtime shadow strength, configurable spotlight | Done |
+| 5 | Soft shadows, temporal accumulation and spatial bilateral denoise | Done |
+| 6 | Ray-traced ambient occlusion / one-bounce GI | Planned |
+| 7 | Ray-traced reflections | Planned |
 
-## Setup
+## Features
 
-First install:
+- DXR shadow pipeline: BLAS/TLAS, raygen/miss/hit-group pipeline, hard and soft shadows
+  (8-sample spherical area light), per-instance alpha-tested geometry masks, temporal
+  history with reprojection, and a 3x3 depth-aware spatial filter.
+- Configurable spotlight loaded from JSON and shown in a bottom-left control panel with
+  sliders and editable numeric fields.
+- Procedural night sky and moon, reflective water with a mirrored planar reflection pass,
+  and a configurable alpha-blended glass wall.
+- Linear HDR scene target with a tonemap pass, followed by the spotlight UI overlay.
+- Static posed SDKMESH character with toon materials and ray-traced shadows.
 
-- [Git](https://git-scm.com/)
+Per frame:
 
-- [CMake](https://cmake.org)
+```text
+reflection pass (sky -> model -> glass)
+-> main pass (sky -> model -> water -> RT shadow composite -> glass)
+-> tonemap -> spotlight UI
+```
 
-- [Visual Studio](https://visualstudio.microsoft.com/downloads/)
+## Project layout
 
-Then type the following in your [terminal](https://hyper.is/).
+```text
+.
+├─ src/          C++ sources: renderer, DXR passes, model/material loaders, config, UI
+├─ shaders/      HLSL shaders; rt_shadow.dxil is built by DXC at build time
+├─ config/       JSON defaults: spotlight.json, glasswall.json
+├─ assets/       Local-only character model, material sidecar and textures
+├─ external/     Submodules: CrossWindow, CrossWindow-Graphics, DirectXTK12, GLM
+├─ build/        Generated build tree (not tracked)
+├─ CMakeLists.txt
+├─ readme.md
+└─ license.md
+```
 
-```bash
-# 🐑 Clone the repo
-git clone https://github.com/alaingalvan/directx12-seed --recurse-submodules
+`assets/` is deliberately omitted from the repository. The character model and textures
+come from a modified *Punishing: Gray Raven* PMX model; I have not committed those model
+assets or textures here. The full scene therefore requires placing the model, its material
+sidecar, and textures into `assets/` locally.
 
-# 💿 go inside the folder
+## Controls and configuration
+
+- Camera: left-drag to orbit, right-drag to pan, mouse wheel to zoom.
+- Panel: drag sliders or click a numeric field. Enter/Tab commits, Esc cancels; clicking
+  outside commits.
+- `config/spotlight.json` stores position, target, color, intensity, range, cone angles,
+  light radius and shadow strength. `config/glasswall.json` stores position, rotation,
+  size, thickness, alpha, reflectivity and tint.
+- Configs load at startup; panel edits are in-memory only. Run from the repository root so
+  `config/` and `assets/` resolve.
+
+## Build
+
+Requirements: Windows 10/11 with a DXR-capable GPU and driver, Visual Studio with the
+Desktop C++ workload, CMake, and Git.
+
+```powershell
+git clone --recurse-submodules https://github.com/YukinoShary/directx12-seed.git
 cd directx12-seed
 
-# 👯 If you forget to `recurse-submodules` you can always run:
-git submodule update --init
+cmake -S . -B build -A x64
+cmake --build build --config Debug
 
-# 👷 Make a build folder
-mkdir build
-cd build
-
-# 🖼️ To build your Visual Studio solution on Windows x64
-cmake .. -A x64
-
-# 🔨 Build project
-cmake --build .
+# Run from the repository root.
+.\build\bin\DirectX12Seed.exe
 ```
 
-> Refer to [this blog post on designing C++ libraries and apps](https://alain.xyz/blog/designing-a-cpp-library) for more details on CMake, Git Submodules, etc.
+The DXR shader library is compiled at build time with `dxc.exe` from the Windows SDK; the
+other HLSL shaders are compiled at runtime. Ray tracing is gated on a DXR probe, so the
+project still runs without DXR support.
 
-## Project Layout
+## Limitations
 
-As your project becomes more complex, you'll want to separate files and organize your application to something more akin to a game or renderer, check out this post on [game engine architecture](https://alain.xyz/blog/game-engine-architecture) and this one on [real time renderer architecture](https://alain.xyz/blog/realtime-renderer-architectures) for more details.
+- Stage 6 (RT AO / GI) and stage 7 (RT reflections) are planned, not implemented.
+- Water uses a planar reflection, not ray-traced reflection.
+- The glass wall uses an analytic sky/moon reflection and is not in the TLAS, so it does not
+  cast ray-traced shadows.
+- Moonlight is a flat ambient term and does not cast shadows; the current character is a
+  static posed mesh without runtime skeletal animation.
 
-```bash
-├─ 📂 external/                    # 👶 Dependencies
-│  ├─ 📁 crosswindow/                    # 🖼️ OS Windows
-│  ├─ 📁 crosswindow-graphics/           # 🎨 DirectX 12 Swapchain Creation
-│  └─ 📁 glm/                            # ➕ Linear Algebra
-├─ 📂 src/                         # 🌟 Source Files
-│  ├─ 📄 Utils.h                         # ⚙️ Utilities (Load Files, Check Shaders, etc.)
-│  ├─ 📄 Renderer.h                      # 🔺 Triangle Draw Code
-│  ├─ 📄 Renderer.cpp                    # -
-│  └─ 📄 Main.cpp                        # 🏁 Application Main
-├─ 📄 .gitignore                   # 👁️ Ignore certain files in git repo
-├─ 📄 CMakeLists.txt               # 🔨 Build Script
-├─ 📄 license.md                   # ⚖️ Your License (Unlicense)
-└─ 📃readme.md                     # 📖 Read Me!
-```
+## Credits
 
-[cmake-img]: https://img.shields.io/badge/cmake-3.6-1f9948.svg?style=flat-square
-[cmake-url]: https://cmake.org/
-[license-img]: https://img.shields.io/:license-mit-blue.svg?style=flat-square
-[license-url]: https://opensource.org/licenses/MIT
+Started from [DirectX 12 Seed](https://github.com/alaingalvan/directx12-seed) by Alain
+Galvan. This project uses CrossWindow, CrossWindow-Graphics, DirectXTK12, GLM, and
+DirectXMesh. See `license.md` for the repository license.
