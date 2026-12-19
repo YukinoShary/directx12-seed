@@ -59,12 +59,21 @@ void xmain(int argc, const char** argv)
             if (event.type == xwin::EventType::MouseMove)
             {
                 const xwin::MouseMoveData data = event.data.mouseMove;
-                renderer.onMouseMove(data.deltax, data.deltay);
+                renderer.onMouseMove(static_cast<int>(data.x),
+                                     static_cast<int>(data.y),
+                                     data.deltax, data.deltay);
             }
 
             if (event.type == xwin::EventType::MouseWheel)
             {
                 renderer.onMouseWheel(static_cast<float>(event.data.mouseWheel.delta));
+            }
+
+            if (event.type == xwin::EventType::Keyboard)
+            {
+                const xwin::KeyboardData data = event.data.keyboard;
+                renderer.onKey(data.key, data.state == xwin::ButtonState::Pressed,
+                               data.modifiers.shift);
             }
 
             if (event.type == xwin::EventType::Close)

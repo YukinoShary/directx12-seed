@@ -1,5 +1,6 @@
 #include "RaytracingShadow.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -22,6 +23,9 @@ namespace
 
 	// 256 bytes is the minimum granularity for a constant buffer.
 	const UINT kConstantBufferBytes = 256;
+
+	// Fixed capacity of the per-instance alpha-mask table (indexed by InstanceID).
+	const UINT kMaxShadowInstances = 256;
 
 	const DXGI_FORMAT kVisibilityFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
@@ -69,6 +73,7 @@ void RaytracingShadowPass::Release()
 	mConstants.reset();
 	mSbtBuffer.reset();
 	mDenoiseConstants.reset();
+	mInstanceAlphaMasks.reset();
 	mRawTarget.reset();
 	mHistory[0].reset();
 	mHistory[1].reset();
@@ -317,7 +322,8 @@ bool RaytracingShadowPass::CreatePipelines(ID3D12Device5* device5, ID3D12Device*
 		return false;
 	}
 
-	// ---- global root signature: CBV b0 + root SRV t0 + UAV table u0 ----
+	// ---- global root signature: CBV b0 + root SRV t0 (TLAS) + UAV table u0
+	//    + root SRV t1 (per-instance alpha masks) ----
 	{
 		D3D12_DESCRIPTOR_RANGE1 uavRange = {};
 		uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
@@ -327,7 +333,7 @@ bool RaytracingShadowPass::CreatePipelines(ID3D12Device5* device5, ID3D12Device*
 		uavRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
 		uavRange.OffsetInDescriptorsFromTableStart = 0;
 
-		D3D12_ROOT_PARAMETER1 parameters[3] = {};
+		D3D12_ROOT_PARAMETER1 parameters[4] = {};
 
 		parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 		parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -347,8 +353,17 @@ bool RaytracingShadowPass::CreatePipelines(ID3D12Device5* device5, ID3D12Device*
 		parameters[2].DescriptorTable.NumDescriptorRanges = 1;
 		parameters[2].DescriptorTable.pDescriptorRanges = &uavRange;
 
+		// Per-instance alpha geometry masks. Indexed by InstanceID in the any-hit shader;
+		// kept as a root SRV so the table needs no descriptor heap slot and can be bound
+		// with the other ray-tracing root arguments.
+		parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+		parameters[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+		parameters[3].Descriptor.ShaderRegister = 1;
+		parameters[3].Descriptor.RegisterSpace = 0;
+		parameters[3].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_NONE;
+
 		D3D12_ROOT_SIGNATURE_DESC1 signatureDesc = {};
-		signatureDesc.NumParameters = 3;
+		signatureDesc.NumParameters = 4;
 		signatureDesc.pParameters = parameters;
 		signatureDesc.NumStaticSamplers = 0;
 		signatureDesc.pStaticSamplers = nullptr;
@@ -499,6 +514,27 @@ bool RaytracingShadowPass::CreatePipelines(ID3D12Device5* device5, ID3D12Device*
 	if (!mDenoiseConstants)
 	{
 		return false;
+	}
+
+	// One uint per TLAS instance: bit i set means geometry i uses the alpha-test shadow
+	// rule. Filled by SetInstanceAlphaMasks() once the TLAS instances are known.
+	mInstanceAlphaMasks = AccelerationStructure::CreateGpuBuffer(device,
+		kMaxShadowInstances * sizeof(UINT), D3D12_RESOURCE_FLAG_NONE,
+		D3D12_RESOURCE_STATE_GENERIC_READ, L"RT shadow instance alpha masks",
+		D3D12_HEAP_TYPE_UPLOAD);
+	if (!mInstanceAlphaMasks)
+	{
+		return false;
+	}
+	{
+		UINT8* maskData = nullptr;
+		if (FAILED(mInstanceAlphaMasks->Map(0, nullptr, reinterpret_cast<void**>(&maskData))) ||
+			!maskData)
+		{
+			return false;
+		}
+		std::memset(maskData, 0, kMaxShadowInstances * sizeof(UINT));
+		mInstanceAlphaMasks->Unmap(0, nullptr);
 	}
 
 	return true;
@@ -800,9 +836,33 @@ void RaytracingShadowPass::SetLight(const DirectX::XMFLOAT3& position, float str
 	mPendingConstants.light.color = { 1.0f, 1.0f, 1.0f, 1.0f };
 }
 
-void RaytracingShadowPass::SetAlphaGeometryMask(UINT mask)
+void RaytracingShadowPass::SetInstanceAlphaMasks(const std::vector<UINT>& masks)
 {
-	mPendingConstants.alphaGeometryMask = DirectX::XMUINT4(mask, 0u, 0u, 0u);
+	if (!mInstanceAlphaMasks)
+	{
+		return;
+	}
+
+	if (masks.size() > kMaxShadowInstances)
+	{
+		printf("[RT] shadow: %zu instance alpha mask(s) exceed the %u-entry table; truncating\n",
+			masks.size(), kMaxShadowInstances);
+	}
+
+	UINT8* maskData = nullptr;
+	if (FAILED(mInstanceAlphaMasks->Map(0, nullptr, reinterpret_cast<void**>(&maskData))) ||
+		!maskData)
+	{
+		return;
+	}
+
+	std::memset(maskData, 0, kMaxShadowInstances * sizeof(UINT));
+	const size_t count = std::min<size_t>(masks.size(), kMaxShadowInstances);
+	if (count > 0)
+	{
+		std::memcpy(maskData, masks.data(), count * sizeof(UINT));
+	}
+	mInstanceAlphaMasks->Unmap(0, nullptr);
 }
 
 void RaytracingShadowPass::SetShadowStrength(float strength)
@@ -882,6 +942,8 @@ void RaytracingShadowPass::Dispatch(ID3D12GraphicsCommandList4* commandList,
 	commandList->SetComputeRootConstantBufferView(0, mConstants->GetGPUVirtualAddress());
 	commandList->SetComputeRootShaderResourceView(1, tlasAddress);
 	commandList->SetComputeRootDescriptorTable(2, GpuDescriptor(DescriptorSlot::RawUav));
+	commandList->SetComputeRootShaderResourceView(
+		3, mInstanceAlphaMasks->GetGPUVirtualAddress());
 
 	commandList->SetPipelineState1(mStateObject.Get());
 

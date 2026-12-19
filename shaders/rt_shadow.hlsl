@@ -33,15 +33,15 @@ cbuffer ShadowCB : register(b0)
 {
     ShadowCamera gCamera;
     ShadowLight gLight;
-    // Bit i set = BLAS geometry i is alpha tested (skirt, hair). Shadow rays skip those so
-    // they do not cast a solid black block.
-    uint4 gAlphaGeometryMask;
     // x: area light radius in world units (0 = hard shadow), y: frame index (drives the
     // per-frame noise rotation), z/w: unused.
     float4 gSoftShadow;
 };
 
 RaytracingAccelerationStructure gScene : register(t0);
+// Per-instance alpha geometry masks, indexed by InstanceID. Bit i set = geometry i is
+// alpha tested (skirt, hair), so shadow rays ignore hits on it.
+StructuredBuffer<uint> gInstanceAlphaMasks : register(t1);
 RWTexture2D<float4> gRawOutput : register(u0);
 
 // 8 samples: the noise this produces is what 5.2 (temporal) and 5.3 (spatial) remove.
@@ -216,7 +216,8 @@ void AnyHitShadow(inout ShadowPayload payload, in BuiltInTriangleIntersectionAtt
     }
 
     const uint geometry = GeometryIndex();
-    if ((gAlphaGeometryMask.x & (1u << geometry)) != 0u)
+    const uint alphaMask = gInstanceAlphaMasks[InstanceID()];
+    if ((alphaMask & (1u << geometry)) != 0u)
     {
         IgnoreHit();   // alpha tested surface: it does not cast a solid shadow
     }

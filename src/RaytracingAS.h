@@ -95,17 +95,25 @@ private:
 	uint32_t m_geometryCount = 0;
 };
 
-// Owns the top-level acceleration structure: a single instance that references the BLAS
+// One TLAS instance. The transform must match the matrix used for rasterization (including
+// the Z mirror the model was exported with), otherwise rays hit a different placement.
+struct TopLevelASInstance
+{
+	D3D12_GPU_VIRTUAL_ADDRESS blasAddress = 0;
+	DirectX::XMFLOAT4X4 worldTransform = {};
+	UINT instanceID = 0;
+	D3D12_RAYTRACING_INSTANCE_FLAGS flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
+};
+
+// Owns the top-level acceleration structure. Every instance references one of the BLASes
 // with the same world transform the rasterizer uses.
 class TopLevelAS : public AccelerationStructure
 {
 public:
 	TopLevelAS() = default;
 
-	// `worldTransform` must match the matrix used for rasterization (including the Z
-	// mirror the model was exported with), otherwise rays hit a different placement.
 	bool Build(ID3D12Device5* device5, ID3D12CommandQueue* queue,
-		D3D12_GPU_VIRTUAL_ADDRESS blasAddress, const DirectX::XMFLOAT4X4& worldTransform);
+		const std::vector<TopLevelASInstance>& instances);
 
 	void Destroy();
 

@@ -20,7 +20,23 @@ cbuffer SceneCB : register(b0)
     row_major float4x4 gModelMatrix : packoffset(c4);
     row_major float4x4 gViewMatrix : packoffset(c8);
     float4 gCameraPosition : packoffset(c12);
+    row_major float4x4 gInvViewProj : packoffset(c13);
+    float4 gMoonDirection : packoffset(c17); // xyz: direction towards the moon, w: angular radius
+    float4 gMoonColor : packoffset(c18);     // rgb: moonlight colour, a: ambient intensity
+    float4 gSkyParams : packoffset(c19);     // x: time, z/w: 1/width, 1/height
 };
+
+// Filled by Renderer from SpotLightConfig::Output every frame.
+struct SpotLightData
+{
+    float4 position;   // xyz: light position
+    float4 target;     // xyz: point the spotlight aims at (defines direction)
+    float4 color;      // rgb: light colour
+    float4 params;     // x: intensity, y: range, z: inner cone (deg), w: outer cone (deg)
+    float4 shadow;     // x: area-light radius, y: shadow strength (unused here)
+};
+
+StructuredBuffer<SpotLightData> gLightData : register(t3);
 
 static float4 outFragColor;
 static float3 inNormal;
@@ -81,31 +97,31 @@ void frag_main()
     float3 diffuseSum = float3(0.0f, 0.0f, 0.0f);
     float3 specularSum = float3(0.0f, 0.0f, 0.0f);
 
-    // ---- Spotlight: the only light in the scene ----
-    // The position matches the ray traced shadow light in Renderer.cpp
-    // (mShadowPass.SetLight), so the ray traced shadows fall exactly where the cone does.
-    static const float3 kSpotPosition = float3(2.4f, 3.2f, -0.6f);
-    static const float3 kSpotTarget = float3(0.8f, 0.1f, 0.27f);
-    static const float kSpotRange = 12.0f;
-    static const float kSpotIntensity = 6.0f;
-    static const float3 kSpotColor = float3(1.0f, 0.97f, 0.93f);
-    static const float kSpotInnerCos = 0.83f;   // ~34 degree half angle
-    static const float kSpotOuterCos = 0.64f;   // ~50 degree half angle
+    // ---- Spotlight: configured from config/spotlight.json and editable in the UI ----
+    // The same buffer feeds the ray traced shadow light in Renderer.cpp.
+    const SpotLightData light = gLightData[0];
+    const float3 lightPosition = light.position.xyz;
+    const float3 spotDelta = light.target.xyz - lightPosition;
+    const float spotDeltaLength = length(spotDelta);
+    const float3 spotAxis = (spotDeltaLength > 1e-5f)
+        ? (spotDelta / spotDeltaLength)
+        : float3(0.0f, -1.0f, 0.0f);
+    const float spotInnerCos = cos(radians(max(light.params.z, 0.01f)));
+    const float spotOuterCos = cos(radians(clamp(light.params.w, 0.01f, 89.9f)));
 
-    float3 toLight = kSpotPosition - inWorldPosition;
+    float3 toLight = lightPosition - inWorldPosition;
     float distanceToLight = length(toLight);
     float3 l = toLight / max(distanceToLight, 0.0001f);
-    float3 spotAxis = normalize(kSpotTarget - kSpotPosition);
 
     // Cone falloff: 1 inside the inner cone, 0 outside the outer cone.
     float cosAngle = dot(-l, spotAxis);
-    float cone = saturate((cosAngle - kSpotOuterCos) / max(kSpotInnerCos - kSpotOuterCos, 0.0001f));
+    float cone = saturate((cosAngle - spotOuterCos) / max(spotInnerCos - spotOuterCos, 0.0001f));
     cone *= cone;
 
-    float rangeAttenuation = saturate(1.0f - distanceToLight / kSpotRange);
+    float rangeAttenuation = saturate(1.0f - distanceToLight / max(light.params.y, 0.001f));
     rangeAttenuation *= rangeAttenuation;
 
-    float3 lightColor = kSpotColor * kSpotIntensity * cone * rangeAttenuation;
+    float3 lightColor = light.color.rgb * light.params.x * cone * rangeAttenuation;
     float ndotl = saturate(dot(n, l));
     // Blend the toon band with plain lambert so the terminator is not a hard step.
     float shade = isToon ? lerp(ToonRamp(ndotl), ndotl, 0.65f) : ndotl;
@@ -114,7 +130,9 @@ void frag_main()
     diffuseSum += lightColor * 0.40f * shade;
     specularSum += lightColor * 0.20f * pow(ndoth, specPower) * step(0.0001f, ndotl);
 
-    float3 lit = albedo * (gMaterialAmbient.rgb * 0.6f + diffuseSum) +
+    // Moonlight is the ambient light of the scene (the light AO / GI will be built on).
+    const float3 ambientLight = gMaterialAmbient.rgb * gMoonColor.rgb * gMoonColor.a;
+    float3 lit = albedo * (ambientLight + diffuseSum) +
                  specColor * albedo * specularSum * 0.45f + gMaterialEmissive.rgb;
     // MMD sphere map: 1 = multiply, 2 = add (MMD "加算"), 3 = subtexture.
     static const float kSphereAddStrength = 1.0f;

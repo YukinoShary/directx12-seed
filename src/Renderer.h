@@ -2,10 +2,13 @@
 
 #include "CrossWindow/CrossWindow.h"
 #include "CrossWindow/Graphics.h"
+#include "GlassWall.h"
 #include "RaytracingAS.h"
 #include "RaytracingShadow.h"
 #include "SdkMeshModel.h"
+#include "SpotLightConfig.h"
 #include "ToonMaterials.h"
+#include "UiRenderer.h"
 
 #include <DirectXMath.h>
 
@@ -59,8 +62,9 @@ class Renderer
 
     // Mouse camera controls: left drag orbits, right drag pans, wheel zooms
     void onMouseButton(bool left, bool pressed, bool isRight);
-    void onMouseMove(int deltaX, int deltaY);
+    void onMouseMove(int x, int y, int deltaX, int deltaY);
     void onMouseWheel(float delta);
+    void onKey(xwin::Key key, bool pressed, bool shift);
 
   protected:
     // Initialize your Graphics API
@@ -97,9 +101,40 @@ class Renderer
     // Set up the swapchain
     void setupSwapchain(unsigned width, unsigned height);
 
+    // Cursor position in client pixels (used to place UI clicks).
+    void queryMousePosition(int& x, int& y) const;
+
     SdkMeshModel mModel;
     BottomLevelAS mBlas;
+    BottomLevelAS mGroundBlas;
+    D3D12ResourcePtr mGroundVertexBuffer;
+    D3D12ResourcePtr mGroundIndexBuffer;
     ToonMaterialSet mToonMaterials;
+    GlassWall mGlassWall;
+    D3D12ResourcePtr mGlassVertexBuffer;
+    D3D12ResourcePtr mGlassIndexBuffer;
+    UINT mGlassIndexCount = 0;
+    ID3D12PipelineState* mGlassPipelineState;
+
+    // Spotlight JSON config + the bottom-left control panel.
+    SpotLightConfig mLightConfig;
+    UiRenderer mUiRenderer;
+    // SpotLightConfig::Output is copied into this upload buffer each frame and bound as
+    // a StructuredBuffer SRV at t3.
+    D3D12ResourcePtr mLightBuffer;
+    UINT8* mMappedLightBuffer;
+
+    // The water ground is a single quad in the model's local space (y = 0), so it shares
+    // the model's world transform (Z mirror + Y offset) in both the rasterizer and the TLAS.
+    struct GroundVertex
+    {
+        DirectX::XMFLOAT3 position;
+        DirectX::XMFLOAT3 normal;
+        DirectX::XMFLOAT2 uv;
+    };
+    static constexpr UINT kGroundVertexCount = 4;
+    static constexpr UINT kGroundIndexCount = 6;
+    static constexpr float kGroundHalfExtent = 400.0f;
 
     std::chrono::time_point<std::chrono::steady_clock> tStart, tEnd;
     float mElapsedTime = 0.0f;
@@ -117,6 +152,14 @@ class Renderer
         DirectX::XMFLOAT4X4 modelMatrix;
         DirectX::XMFLOAT4X4 viewMatrix;
         DirectX::XMFLOAT4 cameraPosition;
+        DirectX::XMFLOAT4X4 invViewProj;
+        // xyz: direction from the scene towards the moon, w: angular radius in radians.
+        DirectX::XMFLOAT4 moonDirection;
+        // rgb: moonlight colour, a: ambient intensity (used as the ambient light for AO/GI).
+        DirectX::XMFLOAT4 moonColor;
+        // x: elapsed time, y: 1 in the reflection pass (hide the mirrored moon disk),
+        // z/w: 1 / width, 1 / height.
+        DirectX::XMFLOAT4 skyParams;
     } uboVS;
 
     struct alignas(16)
@@ -180,10 +223,16 @@ class Renderer
     ID3D12PipelineState* mPipelineState;
     ID3D12PipelineState* mTransparentPipelineState;
     ID3D12PipelineState* mDepthOnlyPipelineState;
+    ID3D12PipelineState* mSkyPipelineState;
+    ID3D12RootSignature* mWaterRootSignature;
+    ID3D12PipelineState* mWaterPipelineState;
 
     // M0: linear-space HDR scene target + tonemap resolve.
     ID3D12Resource* mHdrTarget;
     D3D12_RESOURCE_STATES mHdrState;
+    // Planar reflection target for the water surface (same size/format as the HDR target).
+    ID3D12Resource* mReflectionTarget;
+    D3D12_RESOURCE_STATES mReflectionState;
     ID3D12DescriptorHeap* mTonemapHeap;
     ID3D12RootSignature* mTonemapRootSignature;
     ID3D12PipelineState* mTonemapPipelineState;
@@ -195,6 +244,10 @@ class Renderer
     void buildAccelerationStructures();
 
     TopLevelAS mTlas;
+    // Instance IDs used by the per-instance shadow alpha-mask table (indexed in the shader
+    // by InstanceID). The model is the only instance that uses alpha-tested geometry.
+    UINT mModelInstanceId = 0;
+    UINT mTlasInstanceCount = 0;
 
     // Stage 4: ray traced shadows. Owns its pipeline, visibility target and composite.
     RaytracingShadowPass mShadowPass;

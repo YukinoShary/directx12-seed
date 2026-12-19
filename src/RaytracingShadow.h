@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <DirectXMath.h>
 #include <wrl/client.h>
@@ -33,8 +34,6 @@ struct ShadowConstants
 {
 	ShadowCameraConstants camera;
 	ShadowLightConstants light;
-	// Bit i set = BLAS geometry i is alpha tested (skirt, hair); shadow rays skip it.
-	DirectX::XMUINT4 alphaGeometryMask;
 	// x: area-light radius in world units (0 = hard shadow), y: frame index that drives the
 	// per-frame noise rotation, z/w: unused.
 	DirectX::XMFLOAT4 softShadowParams;
@@ -100,8 +99,9 @@ public:
 	// Radius of the spherical area light in world units. 0 restores the hard shadow.
 	void SetLightRadius(float radius);
 
-	// Bit i set = BLAS geometry i is alpha tested; shadow rays ignore those geometries.
-	void SetAlphaGeometryMask(UINT mask);
+	// Per-instance alpha geometry masks, indexed by TLAS InstanceID. Bit i set means
+	// BLAS geometry i is alpha tested and shadow rays ignore hits on it.
+	void SetInstanceAlphaMasks(const std::vector<UINT>& masks);
 
 	// How much of the scene a fully occluded pixel loses: 0 = no shadow, 1 = black.
 	// Goes to the composite pass as a root 32-bit constant, so it needs no rebuild.
@@ -163,6 +163,8 @@ private:
 	D3D12ResourcePtr mSbtBuffer;
 	D3D12ResourcePtr mConstants;
 	D3D12ResourcePtr mDenoiseConstants;
+	// StructuredBuffer<uint> gInstanceAlphaMasks : register(t1)
+	D3D12ResourcePtr mInstanceAlphaMasks;
 	D3D12ResourcePtr mRawTarget;
 	D3D12ResourcePtr mHistory[2];
 	D3D12ResourcePtr mResolvedTarget;

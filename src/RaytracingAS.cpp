@@ -291,20 +291,21 @@ bool BottomLevelAS::Build(ID3D12Device5* device5, ID3D12CommandQueue* queue,
 // ---- TopLevelAS ----------------------------------------------------------------------
 
 bool TopLevelAS::Build(ID3D12Device5* device5, ID3D12CommandQueue* queue,
-	D3D12_GPU_VIRTUAL_ADDRESS blasAddress, const DirectX::XMFLOAT4X4& worldTransform)
+	const std::vector<TopLevelASInstance>& instances)
 {
 	Destroy();
 
-	if (!device5 || !queue || blasAddress == 0)
+	if (!device5 || !queue || instances.empty())
 	{
 		return false;
 	}
 
 	// ---- 1) instance descriptors, in an upload heap the GPU can read during the build ----
-	// A D3D12_RAYTRACING_INSTANCE_DESC is 64 bytes; the table is rounded up so a few more
-	// instances could be appended without reallocating.
-	constexpr UINT64 kInstanceTableBytes = 256;
-	m_instanceBuffer = CreateGpuBuffer(device5, kInstanceTableBytes,
+	// A D3D12_RAYTRACING_INSTANCE_DESC is 64 bytes.
+	constexpr UINT64 kInstanceDescBytes = sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
+	const UINT64 instanceTableBytes =
+		(static_cast<UINT64>(instances.size()) * kInstanceDescBytes + 255u) & ~255u;
+	m_instanceBuffer = CreateGpuBuffer(device5, instanceTableBytes,
 		D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ,
 		L"TLAS instances", D3D12_HEAP_TYPE_UPLOAD);
 	if (!m_instanceBuffer)
@@ -318,26 +319,36 @@ bool TopLevelAS::Build(ID3D12Device5* device5, ID3D12CommandQueue* queue,
 		return false;
 	}
 
-	ZeroMemory(mapped, sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
-	// D3D12 wants a 3x4 row-major matrix with the translation in the last column.
-	// DirectXMath keeps it in the last row (row-vector convention), so transpose first.
-	const DirectX::XMMATRIX world = DirectX::XMLoadFloat4x4(&worldTransform);
-	DirectX::XMFLOAT4X4 transposed;
-	DirectX::XMStoreFloat4x4(&transposed, DirectX::XMMatrixTranspose(world));
-	memcpy(mapped->Transform, &transposed, sizeof(float) * 12);
+	ZeroMemory(mapped, static_cast<size_t>(instanceTableBytes));
+	for (size_t i = 0; i < instances.size(); ++i)
+	{
+		const TopLevelASInstance& instance = instances[i];
+		if (instance.blasAddress == 0)
+		{
+			continue;
+		}
 
-	mapped->InstanceID = 0;
-	mapped->InstanceMask = 0xFF;
-	mapped->InstanceContributionToHitGroupIndex = 0;
-	mapped->Flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
-	mapped->AccelerationStructure = blasAddress;
+		D3D12_RAYTRACING_INSTANCE_DESC& desc = mapped[i];
+		// D3D12 wants a 3x4 row-major matrix with the translation in the last column.
+		// DirectXMath keeps it in the last row (row-vector convention), so transpose first.
+		const DirectX::XMMATRIX world = DirectX::XMLoadFloat4x4(&instance.worldTransform);
+		DirectX::XMFLOAT4X4 transposed;
+		DirectX::XMStoreFloat4x4(&transposed, DirectX::XMMatrixTranspose(world));
+		memcpy(desc.Transform, &transposed, sizeof(float) * 12);
+
+		desc.InstanceID = instance.instanceID;
+		desc.InstanceMask = 0xFF;
+		desc.InstanceContributionToHitGroupIndex = 0;
+		desc.Flags = instance.flags;
+		desc.AccelerationStructure = instance.blasAddress;
+	}
 	m_instanceBuffer->Unmap(0, nullptr);
 
 	// ---- 2) prebuild info ----
 	D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs = {};
 	inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
 	inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-	inputs.NumDescs = 1;
+	inputs.NumDescs = static_cast<UINT>(instances.size());
 	inputs.pGeometryDescs = nullptr;
 	inputs.InstanceDescs = m_instanceBuffer->GetGPUVirtualAddress();
 	inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;

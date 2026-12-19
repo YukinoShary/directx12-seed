@@ -44,14 +44,22 @@ Renderer::Renderer(xwin::Window& window)
     mSphereBaseIndex = 0;
     mMappedUniformBuffer = nullptr;
     mMappedMaterialBuffer = nullptr;
+    mMappedLightBuffer = nullptr;
 
     mRootSignature = nullptr;
     mPipelineState = nullptr;
     mTransparentPipelineState = nullptr;
     mDepthOnlyPipelineState = nullptr;
+    mSkyPipelineState = nullptr;
+    mWaterRootSignature = nullptr;
+    mWaterPipelineState = nullptr;
+    mGlassPipelineState = nullptr;
+    mGlassIndexCount = 0;
 
     mHdrTarget = nullptr;
     mHdrState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    mReflectionTarget = nullptr;
+    mReflectionState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     mTonemapHeap = nullptr;
     mTonemapRootSignature = nullptr;
     mTonemapPipelineState = nullptr;
@@ -253,7 +261,8 @@ void Renderer::initFrameBuffer()
     {
         // Describe and create a render target view (RTV) descriptor heap.
         D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc = {};
-        rtvHeapDesc.NumDescriptors = backbufferCount + 1; // + HDR scene target
+        // back buffers + HDR scene target + water reflection target
+        rtvHeapDesc.NumDescriptors = backbufferCount + 2;
         rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
         rtvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
         ThrowIfFailed(mDevice->CreateDescriptorHeap(&rtvHeapDesc,
@@ -324,8 +333,26 @@ void Renderer::initFrameBuffer()
         hdrRtv.ptr += static_cast<SIZE_T>(backbufferCount) * mRtvDescriptorSize;
         mDevice->CreateRenderTargetView(mHdrTarget, nullptr, hdrRtv);
 
+        // ---- Planar reflection target for the water surface ----
+        // Same size and format as the HDR target. Rendered before the main pass with the
+        // world mirrored across the water plane, then sampled by the water shader.
+        D3D12_RESOURCE_DESC reflectionDesc = hdrDesc;
+        D3D12_HEAP_PROPERTIES reflectionHeapProps = hdrHeapProps;
+        ThrowIfFailed(mDevice->CreateCommittedResource(
+            &reflectionHeapProps, D3D12_HEAP_FLAG_NONE, &reflectionDesc,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+            IID_PPV_ARGS(&mReflectionTarget)));
+        mReflectionState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
+        D3D12_CPU_DESCRIPTOR_HANDLE reflectionRtv(
+            mRtvHeap->GetCPUDescriptorHandleForHeapStart());
+        reflectionRtv.ptr +=
+            static_cast<SIZE_T>(backbufferCount + 1) * mRtvDescriptorSize;
+        mDevice->CreateRenderTargetView(mReflectionTarget, nullptr, reflectionRtv);
+
         D3D12_DESCRIPTOR_HEAP_DESC tonemapHeapDesc = {};
-        tonemapHeapDesc.NumDescriptors = 1;
+        // 0: HDR resolve source, 1: water reflection source
+        tonemapHeapDesc.NumDescriptors = 2;
         tonemapHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         tonemapHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         ThrowIfFailed(mDevice->CreateDescriptorHeap(&tonemapHeapDesc,
@@ -336,9 +363,15 @@ void Renderer::initFrameBuffer()
         hdrSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         hdrSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         hdrSrvDesc.Texture2D.MipLevels = 1;
-        mDevice->CreateShaderResourceView(
-            mHdrTarget, &hdrSrvDesc,
-            mTonemapHeap->GetCPUDescriptorHandleForHeapStart());
+        D3D12_CPU_DESCRIPTOR_HANDLE hdrSrvHandle =
+            mTonemapHeap->GetCPUDescriptorHandleForHeapStart();
+        mDevice->CreateShaderResourceView(mHdrTarget, &hdrSrvDesc, hdrSrvHandle);
+
+        D3D12_CPU_DESCRIPTOR_HANDLE reflectionSrvHandle = hdrSrvHandle;
+        reflectionSrvHandle.ptr += mDevice->GetDescriptorHandleIncrementSize(
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        mDevice->CreateShaderResourceView(mReflectionTarget, &hdrSrvDesc,
+                                          reflectionSrvHandle);
 
 
         D3D12_RESOURCE_DESC depthDesc = {};
@@ -416,6 +449,11 @@ void Renderer::destroyFrameBuffer()
         mHdrTarget->Release();
         mHdrTarget = nullptr;
     }
+    if (mReflectionTarget)
+    {
+        mReflectionTarget->Release();
+        mReflectionTarget = nullptr;
+    }
 
 }
 
@@ -474,7 +512,7 @@ void Renderer::initializeResources()
         samplerDesc.RegisterSpace = 0;
         samplerDesc.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
-        D3D12_ROOT_PARAMETER1 rootParameters[5] = {};
+        D3D12_ROOT_PARAMETER1 rootParameters[6] = {};
         rootParameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         rootParameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         rootParameters[0].Descriptor.ShaderRegister = 0;
@@ -504,6 +542,13 @@ void Renderer::initializeResources()
         rootParameters[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         rootParameters[4].DescriptorTable.NumDescriptorRanges = 1;
         rootParameters[4].DescriptorTable.pDescriptorRanges = &aoRange;
+
+        // Dynamic spotlight buffer (SpotLightConfig::Output), read as StructuredBuffer<t3>.
+        rootParameters[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        rootParameters[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        rootParameters[5].Descriptor.ShaderRegister = 3;
+        rootParameters[5].Descriptor.RegisterSpace = 0;
+        rootParameters[5].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_NONE;
 
         D3D12_VERSIONED_ROOT_SIGNATURE_DESC rootSignatureDesc;
         rootSignatureDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
@@ -558,6 +603,120 @@ void Renderer::initializeResources()
                              kModelYOffset, sphereTextures))
     {
         throw std::runtime_error("Failed to load SDKMESH model");
+    }
+
+    // ---- Water ground plane ------------------------------------------------------
+    // A single large quad living in the model's local space at y = 0, so the model's world
+    // transform (Z mirror + Y offset) also positions it at the character's feet. The same
+    // vertices feed both the rasterizer and the ground BLAS.
+    {
+        const float e = kGroundHalfExtent;
+        const GroundVertex vertices[kGroundVertexCount] = {
+            {{-e, 0.0f, -e}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f}},
+            {{-e, 0.0f,  e}, {0.0f, 1.0f, 0.0f}, {0.0f, 1.0f}},
+            {{ e, 0.0f,  e}, {0.0f, 1.0f, 0.0f}, {1.0f, 1.0f}},
+            {{ e, 0.0f, -e}, {0.0f, 1.0f, 0.0f}, {1.0f, 0.0f}},
+        };
+        const UINT16 indices[kGroundIndexCount] = {0, 1, 2, 0, 2, 3};
+
+        const UINT64 vertexBytes = sizeof(vertices);
+        const UINT64 indexBytes = sizeof(indices);
+
+        mGroundVertexBuffer = AccelerationStructure::CreateGpuBuffer(
+            mDevice, vertexBytes, D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COMMON, L"Ground vertex buffer");
+        mGroundIndexBuffer = AccelerationStructure::CreateGpuBuffer(
+            mDevice, indexBytes, D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COMMON, L"Ground index buffer");
+        if (!mGroundVertexBuffer || !mGroundIndexBuffer)
+        {
+            throw std::runtime_error("Failed to create ground plane buffers");
+        }
+
+        DirectX::ResourceUploadBatch upload(mDevice);
+        upload.Begin();
+
+        D3D12_SUBRESOURCE_DATA vertexData = {};
+        vertexData.pData = vertices;
+        vertexData.RowPitch = vertexBytes;
+        vertexData.SlicePitch = vertexBytes;
+        upload.Upload(mGroundVertexBuffer.get(), 0, &vertexData, 1);
+
+        D3D12_SUBRESOURCE_DATA indexData = {};
+        indexData.pData = indices;
+        indexData.RowPitch = indexBytes;
+        indexData.SlicePitch = indexBytes;
+        upload.Upload(mGroundIndexBuffer.get(), 0, &indexData, 1);
+
+        auto finished = upload.End(mCommandQueue);
+        finished.wait();
+    }
+
+    // ---- JSON configs (spotlight and glass wall are deliberately separate files) ----
+    if (!mLightConfig.LoadFromJson("config\\spotlight.json"))
+    {
+        std::cerr << "[Light] config\\spotlight.json not loaded, using defaults\n";
+    }
+    if (!mGlassWall.LoadConfigFromJson("config\\glasswall.json"))
+    {
+        std::cerr << "[GlassWall] config\\glasswall.json not loaded, using defaults\n";
+    }
+
+    // ---- Dynamic spotlight data: CPU upload buffer, read as StructuredBuffer<t3> ----
+    {
+        mLightBuffer = AccelerationStructure::CreateGpuBuffer(
+            mDevice, sizeof(SpotLightConfig::Output), D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ, L"Spotlight output",
+            D3D12_HEAP_TYPE_UPLOAD);
+        if (!mLightBuffer)
+        {
+            throw std::runtime_error("Failed to create spotlight output buffer");
+        }
+        D3D12_RANGE readRange = {0, 0};
+        ThrowIfFailed(mLightBuffer->Map(
+            0, &readRange, reinterpret_cast<void**>(&mMappedLightBuffer)));
+        memcpy(mMappedLightBuffer, &mLightConfig.GetOutput(),
+            sizeof(SpotLightConfig::Output));
+    }
+
+    // ---- Glass wall vertex/index buffers ----
+    {
+        const std::vector<GlassWall::Vertex>& glassVertices = mGlassWall.GetVertices();
+        const std::vector<uint16_t>& glassIndices = mGlassWall.GetIndices();
+        mGlassIndexCount = static_cast<UINT>(glassIndices.size());
+        if (!glassVertices.empty() && !glassIndices.empty())
+        {
+            const UINT64 vertexBytes =
+                static_cast<UINT64>(glassVertices.size()) * sizeof(GlassWall::Vertex);
+            const UINT64 indexBytes =
+                static_cast<UINT64>(glassIndices.size()) * sizeof(uint16_t);
+
+            mGlassVertexBuffer = AccelerationStructure::CreateGpuBuffer(
+                mDevice, vertexBytes, D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COMMON, L"Glass vertex buffer");
+            mGlassIndexBuffer = AccelerationStructure::CreateGpuBuffer(
+                mDevice, indexBytes, D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COMMON, L"Glass index buffer");
+            if (!mGlassVertexBuffer || !mGlassIndexBuffer)
+            {
+                throw std::runtime_error("Failed to create glass wall buffers");
+            }
+
+            DirectX::ResourceUploadBatch upload(mDevice);
+            upload.Begin();
+            D3D12_SUBRESOURCE_DATA vertexData = {};
+            vertexData.pData = glassVertices.data();
+            vertexData.RowPitch = vertexBytes;
+            vertexData.SlicePitch = vertexBytes;
+            upload.Upload(mGlassVertexBuffer.get(), 0, &vertexData, 1);
+            D3D12_SUBRESOURCE_DATA indexData = {};
+            indexData.pData = glassIndices.data();
+            indexData.RowPitch = indexBytes;
+            indexData.SlicePitch = indexBytes;
+            upload.Upload(mGlassIndexBuffer.get(), 0, &indexData, 1);
+            auto finished = upload.End(mCommandQueue);
+            finished.wait();
+        }
     }
 
     // Create the pipeline state, which includes compiling and loading shaders.
@@ -711,7 +870,9 @@ void Renderer::initializeResources()
         D3D12_RESOURCE_DESC uboResourceDesc;
         uboResourceDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
         uboResourceDesc.Alignment = 0;
-        uboResourceDesc.Width = (sizeof(uboVS) + 255) & ~255;
+        // Four slots: [0] main model, [1] reflection model, [2] main glass,
+        // [3] reflection glass. The glass needs its own model matrix.
+        uboResourceDesc.Width = ((sizeof(uboVS) + 255) & ~255) * 4;
         uboResourceDesc.Height = 1;
         uboResourceDesc.DepthOrArraySize = 1;
         uboResourceDesc.MipLevels = 1;
@@ -759,6 +920,7 @@ void Renderer::initializeResources()
         memset(mMappedMaterialBuffer, 0,
                static_cast<size_t>(kMaterialSlotStride) * kMaterialSlotCount);
 
+        memset(&uboVS, 0, sizeof(uboVS));
         ThrowIfFailed(mUniformBuffer->Map(
             0, &readRange, reinterpret_cast<void**>(&mMappedUniformBuffer)));
         memcpy(mMappedUniformBuffer, &uboVS, sizeof(uboVS));
@@ -816,7 +978,8 @@ void Renderer::initializeResources()
         psoDesc.SampleMask = UINT_MAX;
         psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         psoDesc.NumRenderTargets = 1;
-        psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        // The forward pass renders into the linear RGBA16F HDR target.
+        psoDesc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
         psoDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
         psoDesc.SampleDesc.Count = 1;
         ThrowIfFailed(mDevice->CreateGraphicsPipelineState(
@@ -971,6 +1134,266 @@ void Renderer::initializeResources()
         }
     }
 
+    // ---- Sky / moon full-screen pass (fullscreen.vert + sky.frag) ----
+    {
+        ID3DBlob* vsBlob = nullptr;
+        ID3DBlob* psBlob = nullptr;
+        ID3DBlob* errors = nullptr;
+
+        char cwdBuffer[1024] = {};
+        _getcwd(cwdBuffer, 1024);
+        const std::string basePath = std::string(cwdBuffer) + "\\";
+        std::wstring vertPath(basePath.begin(), basePath.end());
+        vertPath += L"shaders\\fullscreen.vert.hlsl";
+        std::wstring fragPath(basePath.begin(), basePath.end());
+        fragPath += L"shaders\\sky.frag.hlsl";
+
+#if defined(_DEBUG)
+        const UINT skyCompileFlags = D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
+#else
+        const UINT skyCompileFlags = 0;
+#endif
+        ThrowIfFailed(D3DCompileFromFile(vertPath.c_str(), nullptr, nullptr, "main",
+                                        "vs_5_0", skyCompileFlags, 0, &vsBlob, &errors));
+        ThrowIfFailed(D3DCompileFromFile(fragPath.c_str(), nullptr, nullptr, "main",
+                                        "ps_5_0", skyCompileFlags, 0, &psBlob, &errors));
+
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC skyPsoDesc = {};
+        skyPsoDesc.pRootSignature = mRootSignature;
+        skyPsoDesc.VS = {vsBlob->GetBufferPointer(), vsBlob->GetBufferSize()};
+        skyPsoDesc.PS = {psBlob->GetBufferPointer(), psBlob->GetBufferSize()};
+        skyPsoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        skyPsoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        skyPsoDesc.RasterizerState.FrontCounterClockwise = FALSE;
+        skyPsoDesc.RasterizerState.DepthClipEnable = TRUE;
+        skyPsoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask =
+            D3D12_COLOR_WRITE_ENABLE_ALL;
+        skyPsoDesc.DepthStencilState.DepthEnable = FALSE;
+        skyPsoDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        skyPsoDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        skyPsoDesc.DepthStencilState.StencilEnable = FALSE;
+        skyPsoDesc.SampleMask = UINT_MAX;
+        skyPsoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        skyPsoDesc.NumRenderTargets = 1;
+        skyPsoDesc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        skyPsoDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+        skyPsoDesc.SampleDesc.Count = 1;
+        ThrowIfFailed(mDevice->CreateGraphicsPipelineState(
+            &skyPsoDesc, IID_PPV_ARGS(&mSkyPipelineState)));
+
+        vsBlob->Release();
+        psBlob->Release();
+        if (errors)
+        {
+            errors->Release();
+        }
+    }
+
+    // ---- Water ground pass: model vertex shader + water.frag ----
+    {
+        // Root signature: b0 = SceneCB, t0 = planar reflection, s0 = clamp sampler.
+        D3D12_DESCRIPTOR_RANGE1 srvRange = {};
+        srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        srvRange.NumDescriptors = 1;
+        srvRange.BaseShaderRegister = 0;
+        srvRange.RegisterSpace = 0;
+        srvRange.OffsetInDescriptorsFromTableStart = 0;
+        srvRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
+
+        D3D12_ROOT_PARAMETER1 rootParameters[2] = {};
+        rootParameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        rootParameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        rootParameters[0].Descriptor.ShaderRegister = 0;
+        rootParameters[0].Descriptor.RegisterSpace = 0;
+        rootParameters[0].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_NONE;
+
+        rootParameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rootParameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        rootParameters[1].DescriptorTable.NumDescriptorRanges = 1;
+        rootParameters[1].DescriptorTable.pDescriptorRanges = &srvRange;
+
+        D3D12_STATIC_SAMPLER_DESC sampler = {};
+        sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.MipLODBias = 0.0f;
+        sampler.MaxAnisotropy = 1;
+        sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
+        sampler.MinLOD = 0.0f;
+        sampler.MaxLOD = D3D12_FLOAT32_MAX;
+        sampler.ShaderRegister = 0;
+        sampler.RegisterSpace = 0;
+        sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC rsDesc = {};
+        rsDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+        rsDesc.Desc_1_1.Flags =
+            D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        rsDesc.Desc_1_1.NumParameters = _countof(rootParameters);
+        rsDesc.Desc_1_1.pParameters = rootParameters;
+        rsDesc.Desc_1_1.NumStaticSamplers = 1;
+        rsDesc.Desc_1_1.pStaticSamplers = &sampler;
+
+        ID3DBlob* signature = nullptr;
+        ID3DBlob* sigError = nullptr;
+        ThrowIfFailed(D3D12SerializeVersionedRootSignature(&rsDesc, &signature, &sigError));
+        ThrowIfFailed(mDevice->CreateRootSignature(
+            0, signature->GetBufferPointer(), signature->GetBufferSize(),
+            IID_PPV_ARGS(&mWaterRootSignature)));
+        signature->Release();
+        if (sigError)
+        {
+            sigError->Release();
+        }
+
+        ID3DBlob* vsBlob = nullptr;
+        ID3DBlob* psBlob = nullptr;
+        ID3DBlob* errors = nullptr;
+        char cwdBuffer[1024] = {};
+        _getcwd(cwdBuffer, 1024);
+        const std::string basePath = std::string(cwdBuffer) + "\\";
+        std::wstring vertPath(basePath.begin(), basePath.end());
+        vertPath += L"shaders\\model_lit.vert.hlsl";
+        std::wstring fragPath(basePath.begin(), basePath.end());
+        fragPath += L"shaders\\water.frag.hlsl";
+
+#if defined(_DEBUG)
+        const UINT waterCompileFlags = D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
+#else
+        const UINT waterCompileFlags = 0;
+#endif
+        ThrowIfFailed(D3DCompileFromFile(vertPath.c_str(), nullptr, nullptr, "main",
+                                        "vs_5_0", waterCompileFlags, 0, &vsBlob, &errors));
+        ThrowIfFailed(D3DCompileFromFile(fragPath.c_str(), nullptr, nullptr, "main",
+                                        "ps_5_0", waterCompileFlags, 0, &psBlob, &errors));
+
+        const D3D12_INPUT_ELEMENT_DESC inputLayout[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,
+             D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12,
+             D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24,
+             D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        };
+
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC waterPsoDesc = {};
+        waterPsoDesc.InputLayout = {inputLayout, _countof(inputLayout)};
+        waterPsoDesc.pRootSignature = mWaterRootSignature;
+        waterPsoDesc.VS = {vsBlob->GetBufferPointer(), vsBlob->GetBufferSize()};
+        waterPsoDesc.PS = {psBlob->GetBufferPointer(), psBlob->GetBufferSize()};
+        waterPsoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        waterPsoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        waterPsoDesc.RasterizerState.FrontCounterClockwise = FALSE;
+        waterPsoDesc.RasterizerState.DepthClipEnable = TRUE;
+        waterPsoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask =
+            D3D12_COLOR_WRITE_ENABLE_ALL;
+        waterPsoDesc.DepthStencilState.DepthEnable = TRUE;
+        waterPsoDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        waterPsoDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        waterPsoDesc.DepthStencilState.StencilEnable = FALSE;
+        waterPsoDesc.SampleMask = UINT_MAX;
+        waterPsoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        waterPsoDesc.NumRenderTargets = 1;
+        waterPsoDesc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        waterPsoDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+        waterPsoDesc.SampleDesc.Count = 1;
+        ThrowIfFailed(mDevice->CreateGraphicsPipelineState(
+            &waterPsoDesc, IID_PPV_ARGS(&mWaterPipelineState)));
+
+        vsBlob->Release();
+        psBlob->Release();
+        if (errors)
+        {
+            errors->Release();
+        }
+    }
+
+    // ---- Glass wall pass: model_lit.vert + glass.frag, alpha blended ----
+    {
+        ID3DBlob* vsBlob = nullptr;
+        ID3DBlob* psBlob = nullptr;
+        ID3DBlob* errors = nullptr;
+        char cwdBuffer[1024] = {};
+        _getcwd(cwdBuffer, 1024);
+        const std::string basePath = std::string(cwdBuffer) + "\\";
+        std::wstring vertPath(basePath.begin(), basePath.end());
+        vertPath += L"shaders\\model_lit.vert.hlsl";
+        std::wstring fragPath(basePath.begin(), basePath.end());
+        fragPath += L"shaders\\glass.frag.hlsl";
+
+#if defined(_DEBUG)
+        const UINT glassCompileFlags = D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
+#else
+        const UINT glassCompileFlags = 0;
+#endif
+        ThrowIfFailed(D3DCompileFromFile(vertPath.c_str(), nullptr, nullptr, "main",
+                                        "vs_5_0", glassCompileFlags, 0, &vsBlob, &errors));
+        ThrowIfFailed(D3DCompileFromFile(fragPath.c_str(), nullptr, nullptr, "main",
+                                        "ps_5_0", glassCompileFlags, 0, &psBlob, &errors));
+
+        const D3D12_INPUT_ELEMENT_DESC inputLayout[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,
+             D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12,
+             D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24,
+             D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        };
+
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC glassPsoDesc = {};
+        glassPsoDesc.InputLayout = {inputLayout, _countof(inputLayout)};
+        glassPsoDesc.pRootSignature = mRootSignature;
+        glassPsoDesc.VS = {vsBlob->GetBufferPointer(), vsBlob->GetBufferSize()};
+        glassPsoDesc.PS = {psBlob->GetBufferPointer(), psBlob->GetBufferSize()};
+        glassPsoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        glassPsoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+        glassPsoDesc.RasterizerState.FrontCounterClockwise = FALSE;
+        glassPsoDesc.RasterizerState.DepthClipEnable = TRUE;
+        glassPsoDesc.BlendState.RenderTarget[0].BlendEnable = TRUE;
+        glassPsoDesc.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+        glassPsoDesc.BlendState.RenderTarget[0].DestBlend =
+            D3D12_BLEND_INV_SRC_ALPHA;
+        glassPsoDesc.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+        glassPsoDesc.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+        glassPsoDesc.BlendState.RenderTarget[0].DestBlendAlpha =
+            D3D12_BLEND_INV_SRC_ALPHA;
+        glassPsoDesc.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        glassPsoDesc.BlendState.RenderTarget[0].RenderTargetWriteMask =
+            D3D12_COLOR_WRITE_ENABLE_ALL;
+        glassPsoDesc.DepthStencilState.DepthEnable = TRUE;
+        glassPsoDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        glassPsoDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        glassPsoDesc.DepthStencilState.StencilEnable = FALSE;
+        glassPsoDesc.SampleMask = UINT_MAX;
+        glassPsoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        glassPsoDesc.NumRenderTargets = 1;
+        glassPsoDesc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        glassPsoDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+        glassPsoDesc.SampleDesc.Count = 1;
+        ThrowIfFailed(mDevice->CreateGraphicsPipelineState(
+            &glassPsoDesc, IID_PPV_ARGS(&mGlassPipelineState)));
+
+        vsBlob->Release();
+        psBlob->Release();
+        if (errors)
+        {
+            errors->Release();
+        }
+    }
+
+    // ---- Spotlight control-panel overlay (D3D12 immediate-mode quads + GDI font atlas) ----
+    {
+        char workingDirectory[1024] = {};
+        _getcwd(workingDirectory, 1024);
+        if (!mUiRenderer.Initialize(mDevice, mCommandQueue,
+                std::string(workingDirectory)))
+        {
+            std::cerr << "[UI] control panel renderer initialization failed\n";
+        }
+    }
+
     createCommands();
 
     queryRaytracingSupport();
@@ -983,7 +1406,6 @@ void Renderer::initializeResources()
         _getcwd(workingDirectory, 1024);
         mShadowPass.Initialize(mDevice5, mDevice, mWidth, mHeight,
             std::string(workingDirectory));
-        mShadowPass.SetLight({2.4f, 3.2f, -0.6f}, 1.0f);   // must match kSpotPosition in model_lit.frag.hlsl
 
         // Alpha tested geometry (skirt, hair) must not cast a solid black shadow. The
         // subset order is the same order the BLAS geometries were built in.
@@ -998,16 +1420,18 @@ void Renderer::initializeResources()
                 ++alphaCount;
             }
         }
-        mShadowPass.SetAlphaGeometryMask(alphaMask);
+        // One mask per TLAS instance, indexed by InstanceID in the any-hit shader. Only
+        // the model has alpha-tested geometry; the ground instance gets an all-zero mask.
+        std::vector<UINT> instanceAlphaMasks(
+            static_cast<size_t>(mTlasInstanceCount), 0u);
+        if (mModelInstanceId < instanceAlphaMasks.size())
+        {
+            instanceAlphaMasks[mModelInstanceId] = alphaMask;
+        }
+        mShadowPass.SetInstanceAlphaMasks(instanceAlphaMasks);
 
-        // How much a fully occluded pixel loses: 0 = no shadow, 1 = black.
-        mShadowPass.SetShadowStrength(0.65f);
-
-        // Spherical area light radius in world units: 0 restores the hard shadow. Larger values
-        // widen the penumbra and give the denoiser more noise to remove.
-        mShadowPass.SetLightRadius(0.15f);
-
-        printf("[RT] shadow: %u alpha geometry(s) excluded from shadow casting\n", alphaCount);
+        printf("[RT] shadow: %u alpha geometry(s) excluded from shadow casting (instance %u)\n",
+               alphaCount, mModelInstanceId);
     }
     // Command lists are created in the recording state, but there is nothing
     // to record yet. The main loop expects it to be closed, so close it now.
@@ -1047,6 +1471,12 @@ void Renderer::initializeResources()
 void Renderer::destroyResources()
 {
     mShadowPass.Release();
+    mUiRenderer.Release();
+    if (mLightBuffer && mMappedLightBuffer)
+    {
+        mLightBuffer->Unmap(0, nullptr);
+        mMappedLightBuffer = nullptr;
+    }
     // Sync
     CloseHandle(mFenceEvent);
 
@@ -1153,6 +1583,38 @@ void Renderer::buildAccelerationStructures()
            static_cast<double>(mBlas.GetSizeBytes()) / (1024.0 * 1024.0),
            static_cast<double>(mBlas.GetScratchBytes()) / (1024.0 * 1024.0));
 
+    // ---- Ground plane BLAS (water surface) ----
+    bool groundRayTracingReady = false;
+    if (mGroundVertexBuffer && mGroundIndexBuffer)
+    {
+        SdkMeshModel::SubsetGeometry groundSubset = {};
+        groundSubset.vertexBuffer = mGroundVertexBuffer.get();
+        groundSubset.indexBuffer = mGroundIndexBuffer.get();
+        groundSubset.vertexAddress = mGroundVertexBuffer->GetGPUVirtualAddress();
+        groundSubset.indexAddress = mGroundIndexBuffer->GetGPUVirtualAddress();
+        groundSubset.vertexStride = sizeof(GroundVertex);
+        groundSubset.vertexCount = kGroundVertexCount;
+        groundSubset.vertexOffset = 0;
+        groundSubset.startIndex = 0;
+        groundSubset.indexCount = kGroundIndexCount;
+        groundSubset.indexFormat = DXGI_FORMAT_R16_UINT;
+        groundSubset.materialId = 0;
+        groundSubset.isAlpha = false;
+
+        std::vector<SdkMeshModel::SubsetGeometry> groundSubsets = {groundSubset};
+        if (mGroundBlas.Build(mDevice5, mCommandQueue, groundSubsets))
+        {
+            groundRayTracingReady = true;
+            printf("[RT] ground BLAS ready: %u geometry, %.3f MB\n",
+                   mGroundBlas.GetGeometryCount(),
+                   static_cast<double>(mGroundBlas.GetSizeBytes()) / (1024.0 * 1024.0));
+        }
+        else
+        {
+            printf("[RT] ground BLAS build FAILED, continuing with the model only\n");
+        }
+    }
+
     // The TLAS instance transform has to match the rasterizer, including the Z mirror.
     {
         const DirectX::XMMATRIX world =
@@ -1161,13 +1623,36 @@ void Renderer::buildAccelerationStructures()
         DirectX::XMFLOAT4X4 worldF;
         DirectX::XMStoreFloat4x4(&worldF, world);
 
-        if (!mTlas.Build(mDevice5, mCommandQueue, mBlas.GetGpuAddress(), worldF))
+        std::vector<TopLevelASInstance> instances;
+        TopLevelASInstance modelInstance;
+        modelInstance.blasAddress = mBlas.GetGpuAddress();
+        modelInstance.worldTransform = worldF;
+        modelInstance.instanceID = 0;   // index into the shader's per-instance alpha masks
+        modelInstance.flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
+        instances.push_back(modelInstance);
+
+        if (groundRayTracingReady)
+        {
+            TopLevelASInstance groundInstance;
+            groundInstance.blasAddress = mGroundBlas.GetGpuAddress();
+            groundInstance.worldTransform = worldF;
+            groundInstance.instanceID = 1;
+            // The water is drawn with culling disabled (and the plane can be seen from
+            // either side), so rays must not cull its back faces either.
+            groundInstance.flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
+            instances.push_back(groundInstance);
+        }
+
+        mModelInstanceId = modelInstance.instanceID;
+        mTlasInstanceCount = static_cast<UINT>(instances.size());
+
+        if (!mTlas.Build(mDevice5, mCommandQueue, instances))
         {
             printf("[RT] TLAS build FAILED, ray tracing stays disabled\n");
             mRaytracingSupported = false;
             return;
         }
-    printf("[RT] TLAS ready: 1 instance, %.3f MB\n",
+        printf("[RT] TLAS ready: %zu instance(s), %.3f MB\n", instances.size(),
                static_cast<double>(mTlas.GetSizeBytes()) / (1024.0 * 1024.0));
     }
 }
@@ -1197,40 +1682,38 @@ void Renderer::setupCommands()
     mCommandList->SetDescriptorHeaps(heapCount, heaps);
     if (texHeap)
     {
-        mCommandList->SetGraphicsRootDescriptorTable(
-            2, texHeap->GetGPUDescriptorHandleForHeapStart());
+        const D3D12_GPU_DESCRIPTOR_HANDLE texStart =
+            texHeap->GetGPUDescriptorHandleForHeapStart();
+        // Bind valid descriptors to every table the root signature declares; the sky and
+        // water passes do not use all of them.
+        mCommandList->SetGraphicsRootDescriptorTable(2, texStart);
+        mCommandList->SetGraphicsRootDescriptorTable(3, texStart);
+        mCommandList->SetGraphicsRootDescriptorTable(4, texStart);
     }
 
-    mCommandList->SetGraphicsRootConstantBufferView(
-        0, mUniformBuffer->GetGPUVirtualAddress());
+    // Scene constants live in two consecutive 256-byte-aligned slots of the same upload
+    // buffer: [0] the main camera, [1] the mirrored camera used by the reflection pass.
+    const UINT uboStride = (sizeof(uboVS) + 255u) & ~255u;
+    const UINT64 uboAddress = mUniformBuffer->GetGPUVirtualAddress();
+    mCommandList->SetGraphicsRootConstantBufferView(0, uboAddress);
     mCommandList->SetGraphicsRootConstantBufferView(
         1, mMaterialBuffer->GetGPUVirtualAddress());
 
-    // The scene renders into the HDR target; a tonemap pass resolves it to the back buffer.
-    if (mHdrState != D3D12_RESOURCE_STATE_RENDER_TARGET)
+    // Upload the latest spotlight values (edited by the UI) and bind them for this frame.
+    if (mMappedLightBuffer && mLightBuffer)
     {
-        D3D12_RESOURCE_BARRIER toHdr = {};
-        toHdr.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        toHdr.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-        toHdr.Transition.pResource = mHdrTarget;
-        toHdr.Transition.StateBefore = mHdrState;
-        toHdr.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        toHdr.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        mCommandList->ResourceBarrier(1, &toHdr);
-        mHdrState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        memcpy(mMappedLightBuffer, &mLightConfig.GetOutput(),
+            sizeof(SpotLightConfig::Output));
+        mCommandList->SetGraphicsRootShaderResourceView(
+            5, mLightBuffer->GetGPUVirtualAddress());
     }
 
-    D3D12_CPU_DESCRIPTOR_HANDLE hdrRtvHandle(
-        mRtvHeap->GetCPUDescriptorHandleForHeapStart());
-    hdrRtvHandle.ptr += static_cast<SIZE_T>(backbufferCount) * mRtvDescriptorSize;
-    D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle(
-        mDsvHeap->GetCPUDescriptorHandleForHeapStart());
-    mCommandList->OMSetRenderTargets(1, &hdrRtvHandle, FALSE, &dsvHandle);
+    // Build this frame's control-panel geometry. The vertices are drawn after tonemap.
+    mUiRenderer.Begin(static_cast<int>(mWidth), static_cast<int>(mHeight));
+    mLightConfig.BuildUi(mUiRenderer, static_cast<int>(mWidth),
+        static_cast<int>(mHeight));
+    mUiRenderer.End();
 
-    // Record commands (linear-space clear colour).
-    const float clearColor[] = {0.046f, 0.046f, 0.046f, 1.0f};
-    mCommandList->ClearRenderTargetView(hdrRtvHandle, clearColor, 0, nullptr);
-    mCommandList->ClearDepthStencilView(dsvHandle, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
     // The sdkmesh was exported mirrored along Z (vertex positions came out as (x, y, -z)
     // of the original PMX), which inverts the model's chirality and makes asymmetric
     // texture regions (the skirt mask) land mirrored. Undo it in the model matrix;
@@ -1266,21 +1749,88 @@ void Renderer::setupCommands()
             tanHalfFovY * aspect, tanHalfFovY);
     }
 
+    // Moonlight: cold blue ambient light (also the light AO / GI will operate with) and
+    // the direction of the analytic moon disk in the sky pass.
+    DirectX::XMFLOAT4 moonDirection = {};
+    DirectX::XMStoreFloat4(&moonDirection,
+        DirectX::XMVector3Normalize(DirectX::XMVectorSet(0.38f, 0.30f, 0.87f, 0.0f)));
+    moonDirection.w = 0.035f;   // angular radius in radians
+    const DirectX::XMFLOAT4 moonColor = {0.55f, 0.68f, 1.0f, 0.7f};
+
     DirectX::XMStoreFloat4x4(&uboVS.modelMatrix, world);
     DirectX::XMStoreFloat4x4(&uboVS.viewMatrix, view);
     DirectX::XMStoreFloat4x4(&uboVS.projectionMatrix, projection);
     DirectX::XMStoreFloat4(&uboVS.cameraPosition, cameraPositionWS);
     uboVS.cameraPosition.w = 1.0f;
+    DirectX::XMStoreFloat4x4(&uboVS.invViewProj,
+        DirectX::XMMatrixInverse(nullptr, DirectX::XMMatrixMultiply(view, projection)));
+    uboVS.moonDirection = moonDirection;
+    uboVS.moonColor = moonColor;
+    uboVS.skyParams = {mElapsedTime, 0.0f,
+        1.0f / static_cast<float>(mWidth), 1.0f / static_cast<float>(mHeight)};
 
-    D3D12_RANGE readRange = {0, 0};
-    ThrowIfFailed(mUniformBuffer->Map(
-        0, &readRange, reinterpret_cast<void**>(&mMappedUniformBuffer)));
-    memcpy(mMappedUniformBuffer, &uboVS, sizeof(uboVS));
-    mUniformBuffer->Unmap(0, &readRange);
+    // ---- Planar reflection camera ----
+    // Mirror the world about the water plane (world y = mModel.GetYOffset()). Rendering
+    // the mirrored model with the same camera produces the mirror image, so the water can
+    // sample the reflection target at its own screen position.
+    const float groundY = mModel.GetYOffset();
+    // Row-vector reflection about the horizontal plane y = groundY (2*groundY - y).
+    const DirectX::XMMATRIX waterMirror = DirectX::XMMatrixSet(
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, -1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 2.0f * groundY, 0.0f, 1.0f);
+    const DirectX::XMMATRIX reflectionView =
+        DirectX::XMMatrixMultiply(waterMirror, view);
+    DirectX::XMFLOAT4 eyeF;
+    DirectX::XMStoreFloat4(&eyeF, cameraPositionWS);
+    eyeF.w = 1.0f;
+    const DirectX::XMVECTOR reflectedEye = DirectX::XMVector4Transform(
+        DirectX::XMVectorSet(eyeF.x, eyeF.y, eyeF.z, 1.0f), waterMirror);
+    DirectX::XMFLOAT4 reflectedEyeF;
+    DirectX::XMStoreFloat4(&reflectedEyeF, reflectedEye);
+    reflectedEyeF.w = 1.0f;
 
-    if (auto* model = mModel.Get())
+    auto reflectionUbo = uboVS;
+    DirectX::XMStoreFloat4x4(&reflectionUbo.viewMatrix, reflectionView);
+    DirectX::XMStoreFloat4x4(&reflectionUbo.invViewProj,
+        DirectX::XMMatrixInverse(nullptr,
+            DirectX::XMMatrixMultiply(reflectionView, projection)));
+    reflectionUbo.cameraPosition = reflectedEyeF;
+    // The water shader supplies its own stretched moon glint; do not also draw the
+    // undeformed moon disk into the mirror image.
+    reflectionUbo.skyParams.y = 1.0f;
+
+    // The glass wall has its own world transform (rotation + position), so it gets its own
+    // model matrix in both the main and the mirrored camera slots.
+    const DirectX::XMMATRIX glassWorld = mGlassWall.GetWorldMatrix();
+    auto glassUbo = uboVS;
+    DirectX::XMStoreFloat4x4(&glassUbo.modelMatrix, glassWorld);
+    auto reflectionGlassUbo = reflectionUbo;
+    DirectX::XMStoreFloat4x4(&reflectionGlassUbo.modelMatrix, glassWorld);
+
     {
-        UINT materialSlot = 0;
+        D3D12_RANGE readRange = {0, 0};
+        ThrowIfFailed(mUniformBuffer->Map(
+            0, &readRange, reinterpret_cast<void**>(&mMappedUniformBuffer)));
+        memcpy(mMappedUniformBuffer, &uboVS, sizeof(uboVS));
+        memcpy(mMappedUniformBuffer + uboStride, &reflectionUbo, sizeof(uboVS));
+        memcpy(mMappedUniformBuffer + uboStride * 2, &glassUbo, sizeof(uboVS));
+        memcpy(mMappedUniformBuffer + uboStride * 3, &reflectionGlassUbo, sizeof(uboVS));
+        mUniformBuffer->Unmap(0, &readRange);
+    }
+
+    // Draws the whole model (opaque, then the alpha-tested depth prepass + transparent
+    // pass). Called twice per frame: once for the mirrored water reflection and once for
+    // the main view. `sortCameraPosition` only affects the back-to-front alpha sort.
+    UINT materialSlot = 0;
+    auto drawModel = [&](const DirectX::XMVECTOR& sortCameraPosition)
+    {
+        auto* model = mModel.Get();
+        if (!model)
+        {
+            return;
+        }
         auto drawPart = [&](const DirectX::ModelMeshPart* part)
         {
             if (!part)
@@ -1438,7 +1988,7 @@ void Renderer::setupCommands()
             const DirectX::XMVECTOR meshCenterWorld =
                 DirectX::XMVector3TransformCoord(meshCenterLocal, world);
             const DirectX::XMVECTOR toCamera =
-                DirectX::XMVectorSubtract(meshCenterWorld, cameraPositionWS);
+                DirectX::XMVectorSubtract(meshCenterWorld, sortCameraPosition);
             const float distanceSq =
                 DirectX::XMVectorGetX(DirectX::XMVector3LengthSq(toCamera));
 
@@ -1472,14 +2022,221 @@ void Renderer::setupCommands()
         {
             drawPart(item.part);
         }
+    };
+
+    // Reserve the last material slot for the glass wall so the model's material counter
+    // cannot collide with it.
+    const UINT glassMaterialSlot = kMaterialSlotCount - 1;
+    if (mGlassPipelineState != nullptr)
+    {
+        const DirectX::XMFLOAT3 tint = mGlassWall.GetTint();
+        mMaterialCB.color = {tint.x, tint.y, tint.z, mGlassWall.GetAlpha()};
+        mMaterialCB.specular = {1.0f, 1.0f, 1.0f, 96.0f};
+        mMaterialCB.ambient = {1.0f, 1.0f, 1.0f, 1.0f};
+        mMaterialCB.emissive = {0.0f, 0.0f, 0.0f, 0.0f};
+        mMaterialCB.toon = {0.0f, 0.0f, 0.0f, 0.0f};
+        mMaterialCB.edgeColor = {0.0f, 0.0f, 0.0f, 1.0f};
+        mMaterialCB.extra = {mGlassWall.GetReflectivity(), 0.0f, 0.0f, 0.0f};
+        memcpy(mMappedMaterialBuffer +
+                   static_cast<size_t>(glassMaterialSlot) * kMaterialSlotStride,
+               &mMaterialCB, sizeof(mMaterialCB));
+    }
+
+    // ---- Planar reflection pass: water surface reflection ----
+    if (mReflectionTarget != nullptr && mSkyPipelineState != nullptr)
+    {
+        if (mReflectionState != D3D12_RESOURCE_STATE_RENDER_TARGET)
+        {
+            D3D12_RESOURCE_BARRIER toReflection = {};
+            toReflection.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            toReflection.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+            toReflection.Transition.pResource = mReflectionTarget;
+            toReflection.Transition.StateBefore = mReflectionState;
+            toReflection.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            toReflection.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            mCommandList->ResourceBarrier(1, &toReflection);
+            mReflectionState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        }
+
+        D3D12_CPU_DESCRIPTOR_HANDLE reflectionRtvHandle(
+            mRtvHeap->GetCPUDescriptorHandleForHeapStart());
+        reflectionRtvHandle.ptr +=
+            static_cast<SIZE_T>(backbufferCount + 1) * mRtvDescriptorSize;
+        D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle(
+            mDsvHeap->GetCPUDescriptorHandleForHeapStart());
+        mCommandList->OMSetRenderTargets(1, &reflectionRtvHandle, FALSE, &dsvHandle);
+        const float reflectionClear[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        mCommandList->ClearRenderTargetView(reflectionRtvHandle, reflectionClear, 0, nullptr);
+        mCommandList->ClearDepthStencilView(
+            dsvHandle, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+
+        mCommandList->SetGraphicsRootConstantBufferView(0, uboAddress + uboStride);
+        mCommandList->SetPipelineState(mSkyPipelineState);
+        mCommandList->DrawInstanced(3, 1, 0, 0);
+
+        mCommandList->SetPipelineState(mPipelineState);
+        drawModel(reflectedEye);
+
+        // The glass wall is part of the mirrored scene too (so the water reflects it).
+        if (mGlassPipelineState != nullptr && mGlassVertexBuffer && mGlassIndexBuffer &&
+            mGlassIndexCount > 0)
+        {
+            mCommandList->SetPipelineState(mGlassPipelineState);
+            mCommandList->SetGraphicsRootConstantBufferView(
+                0, uboAddress + uboStride * 3);
+            mCommandList->SetGraphicsRootConstantBufferView(
+                1, mMaterialBuffer->GetGPUVirtualAddress() +
+                       static_cast<UINT64>(glassMaterialSlot) * kMaterialSlotStride);
+            D3D12_VERTEX_BUFFER_VIEW vertexBufferView = {};
+            vertexBufferView.BufferLocation = mGlassVertexBuffer->GetGPUVirtualAddress();
+            vertexBufferView.SizeInBytes = static_cast<UINT>(
+                mGlassWall.GetVertices().size() * sizeof(GlassWall::Vertex));
+            vertexBufferView.StrideInBytes = sizeof(GlassWall::Vertex);
+            D3D12_INDEX_BUFFER_VIEW indexBufferView = {};
+            indexBufferView.BufferLocation = mGlassIndexBuffer->GetGPUVirtualAddress();
+            indexBufferView.SizeInBytes =
+                static_cast<UINT>(mGlassWall.GetIndices().size() * sizeof(uint16_t));
+            indexBufferView.Format = DXGI_FORMAT_R16_UINT;
+            mCommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            mCommandList->IASetVertexBuffers(0, 1, &vertexBufferView);
+            mCommandList->IASetIndexBuffer(&indexBufferView);
+            mCommandList->DrawIndexedInstanced(mGlassIndexCount, 1, 0, 0, 0);
+        }
+
+        D3D12_RESOURCE_BARRIER reflectionToSrv = {};
+        reflectionToSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        reflectionToSrv.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        reflectionToSrv.Transition.pResource = mReflectionTarget;
+        reflectionToSrv.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        reflectionToSrv.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        reflectionToSrv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        mCommandList->ResourceBarrier(1, &reflectionToSrv);
+        mReflectionState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    }
+
+    // ---- Main pass: sky, model and water into the HDR target ----
+    // The scene renders into the HDR target; a tonemap pass resolves it to the back buffer.
+    if (mHdrState != D3D12_RESOURCE_STATE_RENDER_TARGET)
+    {
+        D3D12_RESOURCE_BARRIER toHdr = {};
+        toHdr.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toHdr.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        toHdr.Transition.pResource = mHdrTarget;
+        toHdr.Transition.StateBefore = mHdrState;
+        toHdr.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        toHdr.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        mCommandList->ResourceBarrier(1, &toHdr);
+        mHdrState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    }
+
+    D3D12_CPU_DESCRIPTOR_HANDLE hdrRtvHandle(
+        mRtvHeap->GetCPUDescriptorHandleForHeapStart());
+    hdrRtvHandle.ptr += static_cast<SIZE_T>(backbufferCount) * mRtvDescriptorSize;
+    D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle(
+        mDsvHeap->GetCPUDescriptorHandleForHeapStart());
+    mCommandList->OMSetRenderTargets(1, &hdrRtvHandle, FALSE, &dsvHandle);
+
+    // Record commands (linear-space clear colour).
+    const float clearColor[] = {0.046f, 0.046f, 0.046f, 1.0f};
+    mCommandList->ClearRenderTargetView(hdrRtvHandle, clearColor, 0, nullptr);
+    mCommandList->ClearDepthStencilView(
+        dsvHandle, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+
+    mCommandList->SetGraphicsRootConstantBufferView(0, uboAddress);
+    if (mSkyPipelineState != nullptr)
+    {
+        mCommandList->SetPipelineState(mSkyPipelineState);
+        mCommandList->DrawInstanced(3, 1, 0, 0);
+    }
+
+    mCommandList->SetPipelineState(mPipelineState);
+    drawModel(cameraPositionWS);
+
+    // ---- Water surface ----
+    if (mWaterPipelineState != nullptr && mWaterRootSignature != nullptr &&
+        mGroundVertexBuffer && mGroundIndexBuffer && mTonemapHeap != nullptr)
+    {
+        mCommandList->SetPipelineState(mWaterPipelineState);
+        mCommandList->SetGraphicsRootSignature(mWaterRootSignature);
+
+        ID3D12DescriptorHeap* waterHeaps[] = {mTonemapHeap};
+        mCommandList->SetDescriptorHeaps(_countof(waterHeaps), waterHeaps);
+        mCommandList->SetGraphicsRootConstantBufferView(0, uboAddress);
+        D3D12_GPU_DESCRIPTOR_HANDLE reflectionSrvHandle(
+            mTonemapHeap->GetGPUDescriptorHandleForHeapStart());
+        reflectionSrvHandle.ptr += static_cast<SIZE_T>(mCbvSrvDescriptorSize) * 1;
+        mCommandList->SetGraphicsRootDescriptorTable(1, reflectionSrvHandle);
+
+        D3D12_VERTEX_BUFFER_VIEW vertexBufferView = {};
+        vertexBufferView.BufferLocation = mGroundVertexBuffer->GetGPUVirtualAddress();
+        vertexBufferView.SizeInBytes =
+            static_cast<UINT>(sizeof(GroundVertex)) * kGroundVertexCount;
+        vertexBufferView.StrideInBytes = sizeof(GroundVertex);
+        D3D12_INDEX_BUFFER_VIEW indexBufferView = {};
+        indexBufferView.BufferLocation = mGroundIndexBuffer->GetGPUVirtualAddress();
+        indexBufferView.SizeInBytes = sizeof(UINT16) * kGroundIndexCount;
+        indexBufferView.Format = DXGI_FORMAT_R16_UINT;
+        mCommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        mCommandList->IASetVertexBuffers(0, 1, &vertexBufferView);
+        mCommandList->IASetIndexBuffer(&indexBufferView);
+        mCommandList->DrawIndexedInstanced(kGroundIndexCount, 1, 0, 0, 0);
     }
 
     // ---- Ray traced shadows (stage 4) ----
     if (mRtShadowsEnabled && mShadowPass.IsReady() && mTlas.IsValid())
     {
+        const SpotLightConfig::Output& light = mLightConfig.GetOutput();
+        mShadowPass.SetLight(
+            {light.position.x, light.position.y, light.position.z}, 1.0f);
+        mShadowPass.SetLightRadius(light.shadow.x);
+        mShadowPass.SetShadowStrength(light.shadow.y);
+
         D3D12_CPU_DESCRIPTOR_HANDLE shadowTarget(mRtvHeap->GetCPUDescriptorHandleForHeapStart());
         shadowTarget.ptr += static_cast<SIZE_T>(backbufferCount) * mRtvDescriptorSize;
         mShadowPass.Dispatch(mCommandList4, mTlas.GetGpuAddress(), shadowTarget);
+    }
+
+    // ---- Glass wall (alpha blended, after the RT shadow composite) ----
+    if (mGlassPipelineState != nullptr && mGlassVertexBuffer && mGlassIndexBuffer &&
+        mGlassIndexCount > 0 && texHeap != nullptr)
+    {
+        mCommandList->SetGraphicsRootSignature(mRootSignature);
+        ID3D12DescriptorHeap* glassHeaps[] = {texHeap};
+        mCommandList->SetDescriptorHeaps(_countof(glassHeaps), glassHeaps);
+        const D3D12_GPU_DESCRIPTOR_HANDLE texStart =
+            texHeap->GetGPUDescriptorHandleForHeapStart();
+        mCommandList->SetGraphicsRootDescriptorTable(2, texStart);
+        mCommandList->SetGraphicsRootDescriptorTable(3, texStart);
+        mCommandList->SetGraphicsRootDescriptorTable(4, texStart);
+        if (mLightBuffer)
+        {
+            mCommandList->SetGraphicsRootShaderResourceView(
+                5, mLightBuffer->GetGPUVirtualAddress());
+        }
+        mCommandList->SetGraphicsRootConstantBufferView(
+            0, uboAddress + uboStride * 2);
+        mCommandList->SetGraphicsRootConstantBufferView(
+            1, mMaterialBuffer->GetGPUVirtualAddress() +
+                   static_cast<UINT64>(glassMaterialSlot) * kMaterialSlotStride);
+        mCommandList->OMSetRenderTargets(1, &hdrRtvHandle, FALSE, &dsvHandle);
+        mCommandList->RSSetViewports(1, &mViewport);
+        mCommandList->RSSetScissorRects(1, &mSurfaceSize);
+        mCommandList->SetPipelineState(mGlassPipelineState);
+
+        D3D12_VERTEX_BUFFER_VIEW vertexBufferView = {};
+        vertexBufferView.BufferLocation = mGlassVertexBuffer->GetGPUVirtualAddress();
+        vertexBufferView.SizeInBytes = static_cast<UINT>(
+            mGlassWall.GetVertices().size() * sizeof(GlassWall::Vertex));
+        vertexBufferView.StrideInBytes = sizeof(GlassWall::Vertex);
+        D3D12_INDEX_BUFFER_VIEW indexBufferView = {};
+        indexBufferView.BufferLocation = mGlassIndexBuffer->GetGPUVirtualAddress();
+        indexBufferView.SizeInBytes =
+            static_cast<UINT>(mGlassWall.GetIndices().size() * sizeof(uint16_t));
+        indexBufferView.Format = DXGI_FORMAT_R16_UINT;
+        mCommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        mCommandList->IASetVertexBuffers(0, 1, &vertexBufferView);
+        mCommandList->IASetIndexBuffer(&indexBufferView);
+        mCommandList->DrawIndexedInstanced(mGlassIndexCount, 1, 0, 0, 0);
     }
 
 
@@ -1517,6 +2274,9 @@ void Renderer::setupCommands()
             0, mTonemapHeap->GetGPUDescriptorHandleForHeapStart());
         mCommandList->DrawInstanced(3, 1, 0, 0);
     }
+
+    // Control panel overlays the final tonemapped image.
+    mUiRenderer.Render(mCommandList);
 
     // Indicate that the back buffer will now be used to present.
     D3D12_RESOURCE_BARRIER presentBarrier;
@@ -1610,18 +2370,57 @@ void Renderer::setupSwapchain(unsigned width, unsigned height)
 
 void Renderer::onMouseButton(bool left, bool pressed, bool isRight)
 {
+    int mouseX = 0;
+    int mouseY = 0;
+    queryMousePosition(mouseX, mouseY);
+
     if (isRight)
     {
-        mPanning = pressed;
+        mPanning = pressed && !mLightConfig.IsMouseOver(mouseX, mouseY);
     }
     else if (left)
     {
-        mOrbiting = pressed;
+        HWND hwnd = mWindow ? mWindow->getHwnd() : nullptr;
+        if (pressed)
+        {
+            if (mLightConfig.OnMouseDown(mouseX, mouseY))
+            {
+                mOrbiting = false;
+                if (hwnd && mLightConfig.IsCapturingMouse())
+                {
+                    SetCapture(hwnd);
+                }
+            }
+            else
+            {
+                mOrbiting = true;
+            }
+        }
+        else
+        {
+            if (hwnd && GetCapture() == hwnd)
+            {
+                ReleaseCapture();
+            }
+            mLightConfig.OnMouseUp();
+            mOrbiting = false;
+        }
     }
 }
 
-void Renderer::onMouseMove(int deltaX, int deltaY)
+void Renderer::onMouseMove(int x, int y, int deltaX, int deltaY)
 {
+    // CrossWindow reports 0xFFFFFFFF when the cursor is outside the client area; for UI
+    // dragging (captured with SetCapture) resolve the real client position instead.
+    if (x < 0 || y < 0)
+    {
+        queryMousePosition(x, y);
+    }
+    mLightConfig.OnMouseMove(x, y);
+    if (mLightConfig.IsCapturingMouse())
+    {
+        return;
+    }
     if (mOrbiting)
     {
         const float sensitivity = 0.005f;
@@ -1645,6 +2444,33 @@ void Renderer::onMouseMove(int deltaX, int deltaY)
         pan = DirectX::XMVectorAdd(
             pan, DirectX::XMVectorScale(up, deltaY * scale));
         DirectX::XMStoreFloat3(&mCamPan, pan);
+    }
+}
+
+void Renderer::onKey(xwin::Key key, bool pressed, bool shift)
+{
+    (void)shift;
+    mLightConfig.OnKey(key, pressed);
+}
+
+void Renderer::queryMousePosition(int& x, int& y) const
+{
+    x = 0;
+    y = 0;
+    if (!mWindow)
+    {
+        return;
+    }
+    HWND hwnd = mWindow->getHwnd();
+    if (!hwnd)
+    {
+        return;
+    }
+    POINT point = {};
+    if (GetCursorPos(&point) && ScreenToClient(hwnd, &point))
+    {
+        x = point.x;
+        y = point.y;
     }
 }
 
