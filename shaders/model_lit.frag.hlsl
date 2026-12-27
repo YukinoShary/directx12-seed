@@ -1,6 +1,7 @@
 Texture2D gAlbedo : register(t0);
 Texture2D gSphereMap : register(t1);
 Texture2D gAoMap : register(t2);
+StructuredBuffer<float4> gAOGI : register(t4); // linearized resolved: RGB = GI, A = AO
 SamplerState gSampler : register(s0);
 
 cbuffer MaterialCB : register(b1)
@@ -24,6 +25,7 @@ cbuffer SceneCB : register(b0)
     float4 gMoonDirection : packoffset(c17); // xyz: direction towards the moon, w: angular radius
     float4 gMoonColor : packoffset(c18);     // rgb: moonlight colour, a: ambient intensity
     float4 gSkyParams : packoffset(c19);     // x: time, z/w: 1/width, 1/height
+    float4 gAOGIParams : packoffset(c20);    // x: enabled, y: GI strength, z: AO strength, w: width
 };
 
 // Filled by Renderer from SpotLightConfig::Output every frame.
@@ -42,12 +44,14 @@ static float4 outFragColor;
 static float3 inNormal;
 static float2 inUv;
 static float3 inWorldPosition;
+static float4 inClipPos;
 
 struct SPIRV_Cross_Input
 { 
     float3 inNormal : NORMAL;
     float2 inUv : TEXCOORD0;
     float3 inWorldPosition : TEXCOORD1;
+    float4 svPosition : SV_Position;
 };
 
 struct SPIRV_Cross_Output
@@ -130,9 +134,30 @@ void frag_main()
     diffuseSum += lightColor * 0.40f * shade;
     specularSum += lightColor * 0.20f * pow(ndoth, specPower) * step(0.0001f, ndotl);
 
-    // Moonlight is the ambient light of the scene (the light AO / GI will be built on).
+    // Ray-traced ambient occlusion and one-bounce diffuse GI for the main view. The
+    // resolved texture is loaded at the exact pixel; reflection/glass UBO slots set the
+    // enable flag to zero and keep neutral values.
+    float ao = 1.0f;
+    float3 gi = float3(0.0f, 0.0f, 0.0f);
+    if (gAOGIParams.x > 0.5f)
+    {
+        const uint2 aogiPixel = (uint2)inClipPos.xy;
+        const uint aogiWidth = max(1u, (uint)round(1.0f / max(gSkyParams.z, 1e-6f)));
+        const uint aogiHeight = max(1u, (uint)round(1.0f / max(gSkyParams.w, 1e-6f)));
+        // Clamp the index before loading. The compiler can hoist a load inside a bounds
+        // branch above the guard; an unconditional clamped index keeps the VA in range
+        // and avoids the D3DCompile miscompilation that caused a TDR when zoomed in.
+        const uint2 safePixel = min(aogiPixel, uint2(aogiWidth - 1u, aogiHeight - 1u));
+        const uint aogiIndex = min(safePixel.y * aogiWidth + safePixel.x,
+                                   aogiWidth * aogiHeight - 1u);
+        const float4 aogi = gAOGI.Load(aogiIndex);
+        ao = lerp(1.0f, saturate(aogi.a), saturate(gAOGIParams.z));
+        gi = max(aogi.rgb, 0.0f) * gAOGIParams.y;
+    }
+
+    // Moonlight is the ambient light of the scene (the light AO / GI operate on).
     const float3 ambientLight = gMaterialAmbient.rgb * gMoonColor.rgb * gMoonColor.a;
-    float3 lit = albedo * (ambientLight + diffuseSum) +
+    float3 lit = albedo * (ambientLight * ao + diffuseSum + gi) +
                  specColor * albedo * specularSum * 0.45f + gMaterialEmissive.rgb;
     // MMD sphere map: 1 = multiply, 2 = add (MMD "加算"), 3 = subtexture.
     static const float kSphereAddStrength = 1.0f;
@@ -186,6 +211,7 @@ SPIRV_Cross_Output main(SPIRV_Cross_Input stage_input)
     inNormal = stage_input.inNormal;
     inUv = stage_input.inUv;
     inWorldPosition = stage_input.inWorldPosition;
+    inClipPos = stage_input.svPosition;
     frag_main();
     SPIRV_Cross_Output stage_output;
     stage_output.outFragColor = outFragColor;

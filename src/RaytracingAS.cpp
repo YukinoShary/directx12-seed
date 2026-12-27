@@ -337,7 +337,7 @@ bool TopLevelAS::Build(ID3D12Device5* device5, ID3D12CommandQueue* queue,
 		memcpy(desc.Transform, &transposed, sizeof(float) * 12);
 
 		desc.InstanceID = instance.instanceID;
-		desc.InstanceMask = 0xFF;
+		desc.InstanceMask = instance.instanceMask;
 		desc.InstanceContributionToHitGroupIndex = 0;
 		desc.Flags = instance.flags;
 		desc.AccelerationStructure = instance.blasAddress;

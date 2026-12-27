@@ -16,26 +16,38 @@ Personal work in progress, not a production renderer.
 | 4 | Ray-traced hard shadows and screen-space shadow composite | Done |
 | 4.5 | Shadow refinements: alpha-tested geometry, runtime shadow strength, configurable spotlight | Done |
 | 5 | Soft shadows, temporal accumulation and spatial bilateral denoise | Done |
-| 6 | Ray-traced ambient occlusion / one-bounce GI | Planned |
+| 6 | Ray-traced ambient occlusion / one-bounce GI | Done |
 | 7 | Ray-traced reflections | Planned |
 
 ## Features
 
 - DXR shadow pipeline: BLAS/TLAS, raygen/miss/hit-group pipeline, hard and soft shadows
-  (8-sample spherical area light), per-instance alpha-tested geometry masks, temporal
+  (5-sample spherical area light), per-instance alpha-tested geometry masks, temporal
   history with reprojection, and a 3x3 depth-aware spatial filter.
 - Configurable spotlight loaded from JSON and shown in a bottom-left control panel with
   sliders and editable numeric fields.
 - Procedural night sky and moon, reflective water with a mirrored planar reflection pass,
-  and a configurable alpha-blended glass wall.
+  and a configurable alpha-blended glass wall. The water reflection has its own
+  ray-traced shadow resolve so reflected surfaces are shadowed as well.
 - Linear HDR scene target with a tonemap pass, followed by the spotlight UI overlay.
 - Static posed SDKMESH character with toon materials and ray-traced shadows.
+- Ray-traced ambient occlusion and one-bounce diffuse GI for the main view: short
+  cosine-weighted AO rays and a long GI bounce ray per pixel, per-subset material/geometry
+  tables, temporal accumulation with reprojection and a 3x3 depth-aware spatial filter.
+- Shared main-view first hit: the AO/GI primary raygen writes world normal, material /
+  instance / geometry IDs and hit depth/distance to a shared buffer. The main shadow pass
+  consumes that hit instead of tracing its own primary ray; the reflected-camera shadow
+  pass keeps tracing its own primary because it has a different camera. With F1 off the
+  main shadow pass falls back to its own primary ray.
 
 Per frame:
 
 ```text
-reflection pass (sky -> model -> glass)
--> main pass (sky -> model -> water -> RT shadow composite -> glass)
+reflection pass (sky -> model -> RT shadow composite -> glass)
+-> AO/GI pass (main camera primary -> publish shared first hit
+               -> AO/GI -> temporal -> spatial -> linear resolved buffer)
+-> main pass (sky -> model with AO/GI -> water
+              -> main RT shadow resolve using shared first hit -> glass)
 -> tonemap -> spotlight UI
 ```
 
@@ -44,7 +56,7 @@ reflection pass (sky -> model -> glass)
 ```text
 .
 ├─ src/          C++ sources: renderer, DXR passes, model/material loaders, config, UI
-├─ shaders/      HLSL shaders; rt_shadow.dxil is built by DXC at build time
+├─ shaders/      HLSL shaders; rt_shadow.dxil and rt_ao_gi.dxil are built by DXC at build time
 ├─ config/       JSON defaults: spotlight.json, glasswall.json
 ├─ assets/       Local-only character model, material sidecar and textures
 ├─ external/     Submodules: CrossWindow, CrossWindow-Graphics, DirectXTK12, GLM
@@ -61,7 +73,10 @@ sidecar, and textures into `assets/` locally.
 
 ## Controls and configuration
 
-- Camera: left-drag to orbit, right-drag to pan, mouse wheel to zoom.
+- Camera: left-drag to orbit, right-drag to pan, mouse wheel to zoom. The eye is
+  clamped above the water plane; at the limit, vertical orbit/pan/zoom stops while
+  horizontal movement still works.
+- F1 toggles the main-view ray-traced AO/GI pass for comparison.
 - Panel: drag sliders or click a numeric field. Enter/Tab commits, Esc cancels; clicking
   outside commits.
 - `config/spotlight.json` stores position, target, color, intensity, range, cone angles,
@@ -86,13 +101,16 @@ cmake --build build --config Debug
 .\build\bin\DirectX12Seed.exe
 ```
 
-The DXR shader library is compiled at build time with `dxc.exe` from the Windows SDK; the
-other HLSL shaders are compiled at runtime. Ray tracing is gated on a DXR probe, so the
+The DXR shader libraries are compiled at build time with `dxc.exe` from the Windows SDK;
+the other HLSL shaders are compiled at runtime. Ray tracing is gated on a DXR probe, so the
 project still runs without DXR support.
 
 ## Limitations
 
-- Stage 6 (RT AO / GI) and stage 7 (RT reflections) are planned, not implemented.
+- Stage 7 (RT reflections) is planned, not implemented.
+- Stage 6 AO/GI is main-view only; the mirrored model keeps neutral AO/GI values.
+- GI bounce albedo uses per-subset diffuse * ambient constants rather than diffuse textures,
+  bounce hits do not trace shadow rays, and water/glass are not shaded with AO/GI.
 - Water uses a planar reflection, not ray-traced reflection.
 - The glass wall uses an analytic sky/moon reflection and is not in the TLAS, so it does not
   cast ray-traced shadows.

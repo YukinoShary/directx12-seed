@@ -102,6 +102,9 @@ struct TopLevelASInstance
 	D3D12_GPU_VIRTUAL_ADDRESS blasAddress = 0;
 	DirectX::XMFLOAT4X4 worldTransform = {};
 	UINT instanceID = 0;
+	// Bit mask used by TraceRay's InstanceInclusionMask. Different ray passes can select
+	// different instance sets (for example the reflection shadow pass ignores the water).
+	UINT instanceMask = 0xFF;
 	D3D12_RAYTRACING_INSTANCE_FLAGS flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
 };
 

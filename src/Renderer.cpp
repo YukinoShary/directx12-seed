@@ -512,7 +512,7 @@ void Renderer::initializeResources()
         samplerDesc.RegisterSpace = 0;
         samplerDesc.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
-        D3D12_ROOT_PARAMETER1 rootParameters[6] = {};
+        D3D12_ROOT_PARAMETER1 rootParameters[7] = {};
         rootParameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         rootParameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         rootParameters[0].Descriptor.ShaderRegister = 0;
@@ -549,6 +549,14 @@ void Renderer::initializeResources()
         rootParameters[5].Descriptor.ShaderRegister = 3;
         rootParameters[5].Descriptor.RegisterSpace = 0;
         rootParameters[5].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_NONE;
+
+        // Linearized resolved AO/GI target (RGB = GI, A = AO), read as a
+        // StructuredBuffer<float4> through a root SRV at t4.
+        rootParameters[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        rootParameters[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        rootParameters[6].Descriptor.ShaderRegister = 4;
+        rootParameters[6].Descriptor.RegisterSpace = 0;
+        rootParameters[6].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_NONE;
 
         D3D12_VERSIONED_ROOT_SIGNATURE_DESC rootSignatureDesc;
         rootSignatureDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
@@ -1406,6 +1414,20 @@ void Renderer::initializeResources()
         _getcwd(workingDirectory, 1024);
         mShadowPass.Initialize(mDevice5, mDevice, mWidth, mHeight,
             std::string(workingDirectory));
+        mReflectionShadowPass.Initialize(mDevice5, mDevice, mWidth, mHeight,
+            std::string(workingDirectory));
+        if (mRaytracingSupported)
+        {
+            mAOGIPass.Initialize(mDevice5, mDevice, mWidth, mHeight,
+                std::string(workingDirectory));
+            if (mAOGIPass.IsReady() &&
+                (!mAOGIPass.CreateAOGITables(mDevice, mModel, mToonMaterials,
+                    mTlasInstanceCount, mModelInstanceId) ||
+                 !mAOGIPass.CreateAOGIGeometrySrvs(mDevice, mModel)))
+            {
+                printf("[RT] AO/GI: could not create the geometry tables/SRV descriptors\n");
+            }
+        }
 
         // Alpha tested geometry (skirt, hair) must not cast a solid black shadow. The
         // subset order is the same order the BLAS geometries were built in.
@@ -1428,7 +1450,14 @@ void Renderer::initializeResources()
         {
             instanceAlphaMasks[mModelInstanceId] = alphaMask;
         }
+        mShadowInstanceAlphaMasks = instanceAlphaMasks;
         mShadowPass.SetInstanceAlphaMasks(instanceAlphaMasks);
+        mReflectionShadowPass.SetInstanceAlphaMasks(instanceAlphaMasks);
+        // Main-view shadow rays need the model and the water. The mirrored-camera resolve
+        // must ignore the water: its camera is below the plane, so the water would
+        // otherwise occlude every reflected model pixel.
+        mShadowPass.SetInstanceMask(0x3u);
+        mReflectionShadowPass.SetInstanceMask(0x1u);
 
         printf("[RT] shadow: %u alpha geometry(s) excluded from shadow casting (instance %u)\n",
                alphaCount, mModelInstanceId);
@@ -1471,6 +1500,8 @@ void Renderer::initializeResources()
 void Renderer::destroyResources()
 {
     mShadowPass.Release();
+    mReflectionShadowPass.Release();
+    mAOGIPass.Release();
     mUiRenderer.Release();
     if (mLightBuffer && mMappedLightBuffer)
     {
@@ -1628,6 +1659,7 @@ void Renderer::buildAccelerationStructures()
         modelInstance.blasAddress = mBlas.GetGpuAddress();
         modelInstance.worldTransform = worldF;
         modelInstance.instanceID = 0;   // index into the shader's per-instance alpha masks
+        modelInstance.instanceMask = 0x1u;
         modelInstance.flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
         instances.push_back(modelInstance);
 
@@ -1637,6 +1669,7 @@ void Renderer::buildAccelerationStructures()
             groundInstance.blasAddress = mGroundBlas.GetGpuAddress();
             groundInstance.worldTransform = worldF;
             groundInstance.instanceID = 1;
+            groundInstance.instanceMask = 0x2u;
             // The water is drawn with culling disabled (and the plane can be seen from
             // either side), so rays must not cull its back faces either.
             groundInstance.flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
@@ -1668,28 +1701,53 @@ void Renderer::setupCommands()
     // list, that command list can then be reset at any time and must be before
     // re-recording.
     ThrowIfFailed(mCommandList->Reset(mCommandAllocator, mPipelineState));
+    // The command list resets its IA topology to undefined. Sky/full-screen draws happen
+    // before the first model draw, so establish the triangle-list topology up front.
+    mCommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
     // Set necessary state.
     mCommandList->SetGraphicsRootSignature(mRootSignature);
     mCommandList->RSSetViewports(1, &mViewport);
     mCommandList->RSSetScissorRects(1, &mSurfaceSize);
 
-    // The model heap holds the model textures followed by the MMD sphere maps.
-    ID3D12DescriptorHeap* heaps[1] = {};
-    UINT heapCount = 0;
+    // The model heap holds the model textures followed by the MMD sphere maps. The
+    // resolved AO/GI target is read through a root SRV (StructuredBuffer) at t4 because
+    // D3D12 permits only one CBV/SRV/UAV heap to be bound at a time.
     ID3D12DescriptorHeap* texHeap = mModel.GetTextureHeap();
-    heaps[heapCount++] = texHeap ? texHeap : mUniformBufferHeap;
-    mCommandList->SetDescriptorHeaps(heapCount, heaps);
-    if (texHeap)
+    const bool aoGiAvailable = mRtAOGIEnabled && mAOGIPass.IsReady() &&
+        mRaytracingSupported && mTlas.IsValid() && mAOGIPass.HasSceneData();
+    // The AO/GI raygen also produces the shared main-view first hit. Its Dispatch requires
+    // the shadow pass's alpha-mask buffer, so only advertise the first hit when that pass
+    // will actually run this frame.
+    const bool aoGiDispatched = aoGiAvailable && mShadowPass.GetInstanceAlphaMasksAddress() != 0;
+    auto bindSceneTables = [&]()
     {
-        const D3D12_GPU_DESCRIPTOR_HANDLE texStart =
-            texHeap->GetGPUDescriptorHandleForHeapStart();
-        // Bind valid descriptors to every table the root signature declares; the sky and
-        // water passes do not use all of them.
-        mCommandList->SetGraphicsRootDescriptorTable(2, texStart);
-        mCommandList->SetGraphicsRootDescriptorTable(3, texStart);
-        mCommandList->SetGraphicsRootDescriptorTable(4, texStart);
-    }
+        ID3D12DescriptorHeap* baseHeap = texHeap ? texHeap : mUniformBufferHeap;
+        ID3D12DescriptorHeap* sceneHeaps[] = { baseHeap };
+        mCommandList->SetDescriptorHeaps(_countof(sceneHeaps), sceneHeaps);
+
+        if (texHeap)
+        {
+            const D3D12_GPU_DESCRIPTOR_HANDLE texStart =
+                texHeap->GetGPUDescriptorHandleForHeapStart();
+            // Bind valid descriptors to every table the root signature declares; the sky
+            // and water passes do not use all of them.
+            mCommandList->SetGraphicsRootDescriptorTable(2, texStart);
+            mCommandList->SetGraphicsRootDescriptorTable(3, texStart);
+            mCommandList->SetGraphicsRootDescriptorTable(4, texStart);
+        }
+        if (mLightBuffer)
+        {
+            mCommandList->SetGraphicsRootShaderResourceView(
+                5, mLightBuffer->GetGPUVirtualAddress());
+        }
+        // Bind a valid buffer for t4 here. The main model draw overrides this with the
+        // AO/GI resolved buffer only after the ray pass has transitioned it to a shader
+        // resource; binding it at the start of the frame would be a state-tracking error.
+        mCommandList->SetGraphicsRootShaderResourceView(
+            6, mUniformBuffer->GetGPUVirtualAddress());
+    };
+    bindSceneTables();
 
     // Scene constants live in two consecutive 256-byte-aligned slots of the same upload
     // buffer: [0] the main camera, [1] the mirrored camera used by the reflection pass.
@@ -1729,8 +1787,20 @@ void Renderer::setupCommands()
         DirectX::XMVectorSet(cosP * sinf(mCamYaw), sinf(mCamPitch),
                              -cosP * cosf(mCamYaw), 0.0f),
         mCamDistance);
-    const DirectX::XMVECTOR cameraPositionWS =
+    DirectX::XMVECTOR cameraPositionWS =
         DirectX::XMVectorAdd(camTarget, camOffset);
+    // Hard safety net for the orbit-camera constraints: the input handlers already
+    // keep the eye above this line, but never let a legacy/edge state render below it.
+    {
+        DirectX::XMFLOAT3 cameraPosition;
+        DirectX::XMStoreFloat3(&cameraPosition, cameraPositionWS);
+        const float floorY = cameraFloorY();
+        if (cameraPosition.y < floorY)
+        {
+            cameraPosition.y = floorY;
+            cameraPositionWS = DirectX::XMLoadFloat3(&cameraPosition);
+        }
+    }
     const DirectX::XMMATRIX view = DirectX::XMMatrixLookAtLH(
         cameraPositionWS, camTarget, DirectX::XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f));
     const DirectX::XMMATRIX projection = DirectX::XMMatrixPerspectiveFovLH(
@@ -1746,6 +1816,8 @@ void Renderer::setupCommands()
         DirectX::XMFLOAT4X4 viewProjF;
         DirectX::XMStoreFloat4x4(&viewProjF, DirectX::XMMatrixMultiply(view, projection));
         mShadowPass.SetCamera({eye.x, eye.y, eye.z}, viewProjF,
+            tanHalfFovY * aspect, tanHalfFovY);
+        mAOGIPass.SetCamera({eye.x, eye.y, eye.z}, viewProjF,
             tanHalfFovY * aspect, tanHalfFovY);
     }
 
@@ -1768,6 +1840,8 @@ void Renderer::setupCommands()
     uboVS.moonColor = moonColor;
     uboVS.skyParams = {mElapsedTime, 0.0f,
         1.0f / static_cast<float>(mWidth), 1.0f / static_cast<float>(mHeight)};
+    uboVS.aoGiParams = {aoGiAvailable ? 1.0f : 0.0f, 1.0f, 1.0f,
+        static_cast<float>(mWidth)};
 
     // ---- Planar reflection camera ----
     // Mirror the world about the water plane (world y = mModel.GetYOffset()). Rendering
@@ -1791,12 +1865,28 @@ void Renderer::setupCommands()
     DirectX::XMStoreFloat4(&reflectedEyeF, reflectedEye);
     reflectedEyeF.w = 1.0f;
 
+    // The reflected image needs shadows resolved from the mirrored camera, otherwise its
+    // shadow-receiving surfaces are unshadowed in the water reflection.
+    {
+        DirectX::XMFLOAT4X4 reflectionViewProjF;
+        DirectX::XMStoreFloat4x4(&reflectionViewProjF,
+            DirectX::XMMatrixMultiply(reflectionView, projection));
+        const float tanHalfFovY = tanf(DirectX::XMConvertToRadians(45.0f) * 0.5f);
+        const float aspect = static_cast<float>(mWidth) / static_cast<float>(mHeight);
+        mReflectionShadowPass.SetCamera(
+            {reflectedEyeF.x, reflectedEyeF.y, reflectedEyeF.z},
+            reflectionViewProjF, tanHalfFovY * aspect, tanHalfFovY);
+    }
+
     auto reflectionUbo = uboVS;
     DirectX::XMStoreFloat4x4(&reflectionUbo.viewMatrix, reflectionView);
     DirectX::XMStoreFloat4x4(&reflectionUbo.invViewProj,
         DirectX::XMMatrixInverse(nullptr,
             DirectX::XMMatrixMultiply(reflectionView, projection)));
     reflectionUbo.cameraPosition = reflectedEyeF;
+    // AO/GI is main-view only in this revision; the mirrored model keeps neutral AO=1,
+    // GI=0 until a mirrored AO/GI resolve is added.
+    reflectionUbo.aoGiParams = {0.0f, 0.0f, 0.0f, 0.0f};
     // The water shader supplies its own stretched moon glint; do not also draw the
     // undeformed moon disk into the mirror image.
     reflectionUbo.skyParams.y = 1.0f;
@@ -1806,6 +1896,7 @@ void Renderer::setupCommands()
     const DirectX::XMMATRIX glassWorld = mGlassWall.GetWorldMatrix();
     auto glassUbo = uboVS;
     DirectX::XMStoreFloat4x4(&glassUbo.modelMatrix, glassWorld);
+    glassUbo.aoGiParams = {0.0f, 0.0f, 0.0f, 0.0f};
     auto reflectionGlassUbo = reflectionUbo;
     DirectX::XMStoreFloat4x4(&reflectionGlassUbo.modelMatrix, glassWorld);
 
@@ -2042,6 +2133,46 @@ void Renderer::setupCommands()
                &mMaterialCB, sizeof(mMaterialCB));
     }
 
+    // Draws the glass into either the main HDR target or the water reflection target.
+    // The explicit state binding is needed because the ray-traced shadow resolve runs
+    // immediately before the reflection glass draw.
+    auto drawGlass = [&](D3D12_CPU_DESCRIPTOR_HANDLE targetRtv,
+                         D3D12_CPU_DESCRIPTOR_HANDLE targetDsv,
+                         D3D12_GPU_VIRTUAL_ADDRESS uboSlot)
+    {
+        if (mGlassPipelineState == nullptr || mGlassVertexBuffer == nullptr ||
+            mGlassIndexBuffer == nullptr || mGlassIndexCount == 0 || texHeap == nullptr)
+        {
+            return;
+        }
+
+        mCommandList->SetGraphicsRootSignature(mRootSignature);
+        bindSceneTables();
+        mCommandList->SetGraphicsRootConstantBufferView(0, uboSlot);
+        mCommandList->SetGraphicsRootConstantBufferView(
+            1, mMaterialBuffer->GetGPUVirtualAddress() +
+                   static_cast<UINT64>(glassMaterialSlot) * kMaterialSlotStride);
+        mCommandList->OMSetRenderTargets(1, &targetRtv, FALSE, &targetDsv);
+        mCommandList->RSSetViewports(1, &mViewport);
+        mCommandList->RSSetScissorRects(1, &mSurfaceSize);
+        mCommandList->SetPipelineState(mGlassPipelineState);
+
+        D3D12_VERTEX_BUFFER_VIEW vertexBufferView = {};
+        vertexBufferView.BufferLocation = mGlassVertexBuffer->GetGPUVirtualAddress();
+        vertexBufferView.SizeInBytes = static_cast<UINT>(
+            mGlassWall.GetVertices().size() * sizeof(GlassWall::Vertex));
+        vertexBufferView.StrideInBytes = sizeof(GlassWall::Vertex);
+        D3D12_INDEX_BUFFER_VIEW indexBufferView = {};
+        indexBufferView.BufferLocation = mGlassIndexBuffer->GetGPUVirtualAddress();
+        indexBufferView.SizeInBytes =
+            static_cast<UINT>(mGlassWall.GetIndices().size() * sizeof(uint16_t));
+        indexBufferView.Format = DXGI_FORMAT_R16_UINT;
+        mCommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        mCommandList->IASetVertexBuffers(0, 1, &vertexBufferView);
+        mCommandList->IASetIndexBuffer(&indexBufferView);
+        mCommandList->DrawIndexedInstanced(mGlassIndexCount, 1, 0, 0, 0);
+    };
+
     // ---- Planar reflection pass: water surface reflection ----
     if (mReflectionTarget != nullptr && mSkyPipelineState != nullptr)
     {
@@ -2077,31 +2208,23 @@ void Renderer::setupCommands()
         mCommandList->SetPipelineState(mPipelineState);
         drawModel(reflectedEye);
 
-        // The glass wall is part of the mirrored scene too (so the water reflects it).
-        if (mGlassPipelineState != nullptr && mGlassVertexBuffer && mGlassIndexBuffer &&
-            mGlassIndexCount > 0)
+        // Resolve ray-traced shadows for the mirrored camera and composite them into the
+        // reflection before drawing glass. The reflection camera is below the water plane,
+        // so this pass excludes the water instance (see SetInstanceMask at initialization).
+        if (mRtShadowsEnabled && mReflectionShadowPass.IsReady() && mTlas.IsValid())
         {
-            mCommandList->SetPipelineState(mGlassPipelineState);
-            mCommandList->SetGraphicsRootConstantBufferView(
-                0, uboAddress + uboStride * 3);
-            mCommandList->SetGraphicsRootConstantBufferView(
-                1, mMaterialBuffer->GetGPUVirtualAddress() +
-                       static_cast<UINT64>(glassMaterialSlot) * kMaterialSlotStride);
-            D3D12_VERTEX_BUFFER_VIEW vertexBufferView = {};
-            vertexBufferView.BufferLocation = mGlassVertexBuffer->GetGPUVirtualAddress();
-            vertexBufferView.SizeInBytes = static_cast<UINT>(
-                mGlassWall.GetVertices().size() * sizeof(GlassWall::Vertex));
-            vertexBufferView.StrideInBytes = sizeof(GlassWall::Vertex);
-            D3D12_INDEX_BUFFER_VIEW indexBufferView = {};
-            indexBufferView.BufferLocation = mGlassIndexBuffer->GetGPUVirtualAddress();
-            indexBufferView.SizeInBytes =
-                static_cast<UINT>(mGlassWall.GetIndices().size() * sizeof(uint16_t));
-            indexBufferView.Format = DXGI_FORMAT_R16_UINT;
-            mCommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            mCommandList->IASetVertexBuffers(0, 1, &vertexBufferView);
-            mCommandList->IASetIndexBuffer(&indexBufferView);
-            mCommandList->DrawIndexedInstanced(mGlassIndexCount, 1, 0, 0, 0);
+            const SpotLightConfig::Output& light = mLightConfig.GetOutput();
+            mReflectionShadowPass.SetLight(
+                {light.position.x, light.position.y, light.position.z}, 1.0f);
+            mReflectionShadowPass.SetLightRadius(light.shadow.x);
+            mReflectionShadowPass.SetShadowStrength(light.shadow.y);
+            mReflectionShadowPass.Dispatch(mCommandList4, mTlas.GetGpuAddress(),
+                reflectionRtvHandle);
         }
+
+        // The glass wall is part of the mirrored scene; like the main pass, it is drawn
+        // after the shadow composite so the shadow mask does not darken it.
+        drawGlass(reflectionRtvHandle, dsvHandle, uboAddress + uboStride * 3);
 
         D3D12_RESOURCE_BARRIER reflectionToSrv = {};
         reflectionToSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -2112,6 +2235,17 @@ void Renderer::setupCommands()
         reflectionToSrv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         mCommandList->ResourceBarrier(1, &reflectionToSrv);
         mReflectionState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    }
+
+    // ---- Stage 6: AO + one-bounce GI for the main camera ----
+    // This runs after the reflection image has consumed its own shadow resolve and before
+    // the model shader samples the resolved AO/GI target. The water reflection remains
+    // neutral for AO/GI in this revision (see the scene UBO's aoGiParams).
+    if (aoGiDispatched)
+    {
+        mAOGIPass.SetLight(mLightConfig.GetOutput());
+        mAOGIPass.Dispatch(mCommandList4, mTlas.GetGpuAddress(),
+            mShadowPass.GetInstanceAlphaMasksAddress());
     }
 
     // ---- Main pass: sky, model and water into the HDR target ----
@@ -2141,6 +2275,16 @@ void Renderer::setupCommands()
     mCommandList->ClearRenderTargetView(hdrRtvHandle, clearColor, 0, nullptr);
     mCommandList->ClearDepthStencilView(
         dsvHandle, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+
+    // Restore the main scene state: the reflection pass may have ended in the shadow
+    // composite or glass root signature/descriptor-heap state.
+    mCommandList->SetGraphicsRootSignature(mRootSignature);
+    bindSceneTables();
+    if (aoGiAvailable)
+    {
+        mCommandList->SetGraphicsRootShaderResourceView(
+            6, mAOGIPass.GetResolvedBufferAddress());
+    }
 
     mCommandList->SetGraphicsRootConstantBufferView(0, uboAddress);
     if (mSkyPipelineState != nullptr)
@@ -2193,51 +2337,15 @@ void Renderer::setupCommands()
 
         D3D12_CPU_DESCRIPTOR_HANDLE shadowTarget(mRtvHeap->GetCPUDescriptorHandleForHeapStart());
         shadowTarget.ptr += static_cast<SIZE_T>(backbufferCount) * mRtvDescriptorSize;
-        mShadowPass.Dispatch(mCommandList4, mTlas.GetGpuAddress(), shadowTarget);
+        const D3D12_GPU_VIRTUAL_ADDRESS firstHitAddress =
+            aoGiDispatched ? mAOGIPass.GetFirstHitBufferAddress() : 0;
+        const bool useFirstHit = aoGiDispatched && firstHitAddress != 0;
+        mShadowPass.Dispatch(mCommandList4, mTlas.GetGpuAddress(), shadowTarget,
+            firstHitAddress, useFirstHit);
     }
 
     // ---- Glass wall (alpha blended, after the RT shadow composite) ----
-    if (mGlassPipelineState != nullptr && mGlassVertexBuffer && mGlassIndexBuffer &&
-        mGlassIndexCount > 0 && texHeap != nullptr)
-    {
-        mCommandList->SetGraphicsRootSignature(mRootSignature);
-        ID3D12DescriptorHeap* glassHeaps[] = {texHeap};
-        mCommandList->SetDescriptorHeaps(_countof(glassHeaps), glassHeaps);
-        const D3D12_GPU_DESCRIPTOR_HANDLE texStart =
-            texHeap->GetGPUDescriptorHandleForHeapStart();
-        mCommandList->SetGraphicsRootDescriptorTable(2, texStart);
-        mCommandList->SetGraphicsRootDescriptorTable(3, texStart);
-        mCommandList->SetGraphicsRootDescriptorTable(4, texStart);
-        if (mLightBuffer)
-        {
-            mCommandList->SetGraphicsRootShaderResourceView(
-                5, mLightBuffer->GetGPUVirtualAddress());
-        }
-        mCommandList->SetGraphicsRootConstantBufferView(
-            0, uboAddress + uboStride * 2);
-        mCommandList->SetGraphicsRootConstantBufferView(
-            1, mMaterialBuffer->GetGPUVirtualAddress() +
-                   static_cast<UINT64>(glassMaterialSlot) * kMaterialSlotStride);
-        mCommandList->OMSetRenderTargets(1, &hdrRtvHandle, FALSE, &dsvHandle);
-        mCommandList->RSSetViewports(1, &mViewport);
-        mCommandList->RSSetScissorRects(1, &mSurfaceSize);
-        mCommandList->SetPipelineState(mGlassPipelineState);
-
-        D3D12_VERTEX_BUFFER_VIEW vertexBufferView = {};
-        vertexBufferView.BufferLocation = mGlassVertexBuffer->GetGPUVirtualAddress();
-        vertexBufferView.SizeInBytes = static_cast<UINT>(
-            mGlassWall.GetVertices().size() * sizeof(GlassWall::Vertex));
-        vertexBufferView.StrideInBytes = sizeof(GlassWall::Vertex);
-        D3D12_INDEX_BUFFER_VIEW indexBufferView = {};
-        indexBufferView.BufferLocation = mGlassIndexBuffer->GetGPUVirtualAddress();
-        indexBufferView.SizeInBytes =
-            static_cast<UINT>(mGlassWall.GetIndices().size() * sizeof(uint16_t));
-        indexBufferView.Format = DXGI_FORMAT_R16_UINT;
-        mCommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        mCommandList->IASetVertexBuffers(0, 1, &vertexBufferView);
-        mCommandList->IASetIndexBuffer(&indexBufferView);
-        mCommandList->DrawIndexedInstanced(mGlassIndexCount, 1, 0, 0, 0);
-    }
+    drawGlass(hdrRtvHandle, dsvHandle, uboAddress + uboStride * 2);
 
 
     // ---- Tonemap: HDR target -> back buffer ----
@@ -2366,6 +2474,43 @@ void Renderer::setupSwapchain(unsigned width, unsigned height)
         }
     }
     mFrameIndex = mSwapchain->GetCurrentBackBufferIndex();
+
+}
+
+float Renderer::cameraFloorY() const
+{
+    return mModel.GetYOffset() + kCameraGroundClearance;
+}
+
+float Renderer::cameraPositionY() const
+{
+    return mCamPan.y + sinf(mCamPitch) * mCamDistance;
+}
+
+void Renderer::clampCameraOrbitToGround()
+{
+    const float floorY = cameraFloorY();
+    if (mCamPan.y < floorY)
+    {
+        mCamPan.y = floorY;
+    }
+
+    // camera.y = pan.y + sin(pitch) * distance.  Clamp pitch so the eye can never
+    // go below floorY; at the limit the pitch simply stops changing while yaw still
+    // works normally.
+    const float minSinRaw = (floorY - mCamPan.y) / mCamDistance;
+    const float minSin = minSinRaw < -1.0f ? -1.0f : (minSinRaw > 0.0f ? 0.0f : minSinRaw);
+    const float groundPitch = asinf(minSin);
+    const float limit = DirectX::XM_PIDIV2 - 0.01f;
+    const float lower = groundPitch > -limit ? groundPitch : -limit;
+    if (mCamPitch < lower)
+    {
+        mCamPitch = lower;
+    }
+    if (mCamPitch > limit)
+    {
+        mCamPitch = limit;
+    }
 }
 
 void Renderer::onMouseButton(bool left, bool pressed, bool isRight)
@@ -2424,10 +2569,9 @@ void Renderer::onMouseMove(int x, int y, int deltaX, int deltaY)
     if (mOrbiting)
     {
         const float sensitivity = 0.005f;
-        const float limit = DirectX::XM_PIDIV2 - 0.01f;
         mCamYaw -= deltaX * sensitivity;
         mCamPitch += deltaY * sensitivity;
-        mCamPitch = mCamPitch > limit ? limit : (mCamPitch < -limit ? -limit : mCamPitch);
+        clampCameraOrbitToGround();
     }
     else if (mPanning)
     {
@@ -2439,17 +2583,38 @@ void Renderer::onMouseMove(int x, int y, int deltaX, int deltaY)
             DirectX::XMVector3Cross(DirectX::XMVectorSet(0, 1, 0, 0), forward));
         const DirectX::XMVECTOR up = DirectX::XMVector3Cross(forward, right);
         DirectX::XMVECTOR pan = DirectX::XMLoadFloat3(&mCamPan);
-        pan = DirectX::XMVectorAdd(
-            pan, DirectX::XMVectorScale(right, -deltaX * scale));
-        pan = DirectX::XMVectorAdd(
-            pan, DirectX::XMVectorScale(up, deltaY * scale));
+
+        // Panning moves both target and eye.  Clamp only the world-Y component of the
+        // pan delta to the remaining ground clearance: at the floor, vertical panning
+        // stops but the horizontal X/Z part of the drag still works.
+        const float floorY = cameraFloorY();
+        const float currentCameraY = cameraPositionY();
+        const float lowestY = mCamPan.y < currentCameraY ? mCamPan.y : currentCameraY;
+        const float minDeltaY = floorY - lowestY;
+
+        const DirectX::XMVECTOR delta = DirectX::XMVectorAdd(
+            DirectX::XMVectorScale(right, -deltaX * scale),
+            DirectX::XMVectorScale(up, deltaY * scale));
+        DirectX::XMFLOAT3 deltaF;
+        DirectX::XMStoreFloat3(&deltaF, delta);
+        if (deltaF.y < minDeltaY)
+        {
+            deltaF.y = minDeltaY;
+        }
+        pan = DirectX::XMVectorAdd(pan, DirectX::XMLoadFloat3(&deltaF));
         DirectX::XMStoreFloat3(&mCamPan, pan);
+        clampCameraOrbitToGround();
     }
 }
 
 void Renderer::onKey(xwin::Key key, bool pressed, bool shift)
 {
     (void)shift;
+    if (pressed && key == xwin::Key::F1)
+    {
+        mRtAOGIEnabled = !mRtAOGIEnabled;
+        mAOGIPass.ResetHistory();
+    }
     mLightConfig.OnKey(key, pressed);
 }
 
@@ -2476,8 +2641,28 @@ void Renderer::queryMousePosition(int& x, int& y) const
 
 void Renderer::onMouseWheel(float delta)
 {
-    mCamDistance *= powf(0.9f, delta);
-    mCamDistance = mCamDistance > 100.0f ? 100.0f : (mCamDistance < 0.2f ? 0.2f : mCamDistance);
+    float newDistance = mCamDistance * powf(0.9f, delta);
+    newDistance = newDistance > 100.0f ? 100.0f : (newDistance < 0.2f ? 0.2f : newDistance);
+
+    // With a negative pitch, zooming out lowers the eye toward the target.  Stop
+    // expanding at the distance that would reach the floor; zooming in remains
+    // available because it raises the eye.
+    const float floorY = cameraFloorY();
+    if (mCamPan.y < floorY)
+    {
+        mCamPan.y = floorY;
+    }
+    const float sinPitch = sinf(mCamPitch);
+    if (sinPitch < -1e-5f)
+    {
+        const float maxDistance = (mCamPan.y - floorY) / (-sinPitch);
+        if (maxDistance > 0.0f && newDistance > maxDistance)
+        {
+            newDistance = maxDistance;
+        }
+    }
+    mCamDistance = newDistance < 0.2f ? 0.2f : newDistance;
+    clampCameraOrbitToGround();
 }
 
 void Renderer::resize(unsigned width, unsigned height)
@@ -2513,6 +2698,22 @@ void Renderer::resize(unsigned width, unsigned height)
         _getcwd(workingDirectory, 1024);
         mShadowPass.Initialize(mDevice5, mDevice, mWidth, mHeight,
             std::string(workingDirectory));
+        mReflectionShadowPass.Initialize(mDevice5, mDevice, mWidth, mHeight,
+            std::string(workingDirectory));
+        if (mAOGIPass.IsReady())
+        {
+            mAOGIPass.Initialize(mDevice5, mDevice, mWidth, mHeight,
+                std::string(workingDirectory));
+            if (!mAOGIPass.HasSceneData() &&
+                (!mAOGIPass.CreateAOGITables(mDevice, mModel, mToonMaterials,
+                    mTlasInstanceCount, mModelInstanceId) ||
+                 !mAOGIPass.CreateAOGIGeometrySrvs(mDevice, mModel)))
+            {
+                printf("[RT] AO/GI: could not recreate the geometry tables/SRV descriptors after resize\n");
+            }
+        }
+        mShadowPass.SetInstanceAlphaMasks(mShadowInstanceAlphaMasks);
+        mReflectionShadowPass.SetInstanceAlphaMasks(mShadowInstanceAlphaMasks);
     }
 }
 

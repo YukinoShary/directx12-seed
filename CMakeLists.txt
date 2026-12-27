@@ -125,8 +125,15 @@ if(DXC_EXE)
                 ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rt_shadow.hlsl
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rt_shadow.hlsl
         COMMENT "Compiling the ray tracing shader library (lib_6_3)")
+    add_custom_command(
+        OUTPUT ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rt_ao_gi.dxil
+        COMMAND "${DXC_EXE}" -T lib_6_5 -Fo ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rt_ao_gi.dxil
+                ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rt_ao_gi.hlsl
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rt_ao_gi.hlsl
+        COMMENT "Compiling the AO/GI ray tracing shader library (lib_6_5)")
     add_custom_target(raytracing_shaders DEPENDS
-        ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rt_shadow.dxil)
+        ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rt_shadow.dxil
+        ${CMAKE_CURRENT_SOURCE_DIR}/shaders/rt_ao_gi.dxil)
 else()
     message(WARNING "dxc.exe not found: ray tracing shaders will not be compiled")
 endif()

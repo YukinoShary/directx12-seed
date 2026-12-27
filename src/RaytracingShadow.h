@@ -37,6 +37,9 @@ struct ShadowConstants
 	// x: area-light radius in world units (0 = hard shadow), y: frame index that drives the
 	// per-frame noise rotation, z/w: unused.
 	DirectX::XMFLOAT4 softShadowParams;
+	// x: TraceRay instance inclusion mask. y: 1 when the shared main-view first-hit buffer
+	// is valid for this dispatch. z/w: unused.
+	DirectX::XMUINT4 instanceMaskParams;
 };
 
 static_assert(sizeof(ShadowConstants) <= 256, "shadow constants must fit one 256-byte cbuffer");
@@ -103,14 +106,27 @@ public:
 	// BLAS geometry i is alpha tested and shadow rays ignore hits on it.
 	void SetInstanceAlphaMasks(const std::vector<UINT>& masks);
 
+	// TraceRay InstanceInclusionMask for this pass's primary and shadow rays.
+	void SetInstanceMask(UINT mask);
+
+	// GPU address of the per-instance alpha-mask table. The AO/GI pass reuses the main
+	// shadow pass's table instead of uploading a second copy.
+	D3D12_GPU_VIRTUAL_ADDRESS GetInstanceAlphaMasksAddress() const
+	{
+		return mInstanceAlphaMasks ? mInstanceAlphaMasks->GetGPUVirtualAddress() : 0;
+	}
+
 	// How much of the scene a fully occluded pixel loses: 0 = no shadow, 1 = black.
 	// Goes to the composite pass as a root 32-bit constant, so it needs no rebuild.
 	void SetShadowStrength(float strength);
 
 	// Records the ray dispatch, the temporal/spatial resolve and the darkening composite
-	// into `commandList`.
+	// into `commandList`. When `useFirstHit` is true, the raygen consumes the shared main
+	// first-hit buffer at `firstHitAddress` instead of tracing its own primary ray. The
+	// reflected-camera pass passes false because it has a different view.
 	void Dispatch(ID3D12GraphicsCommandList4* commandList,
-		D3D12_GPU_VIRTUAL_ADDRESS tlasAddress, const D3D12_CPU_DESCRIPTOR_HANDLE& targetRtv);
+		D3D12_GPU_VIRTUAL_ADDRESS tlasAddress, const D3D12_CPU_DESCRIPTOR_HANDLE& targetRtv,
+		D3D12_GPU_VIRTUAL_ADDRESS firstHitAddress = 0, bool useFirstHit = false);
 
 private:
 	// Descriptor heap slot layout. This enum is the single source of truth for the slots:

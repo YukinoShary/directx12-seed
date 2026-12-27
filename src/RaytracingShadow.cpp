@@ -323,7 +323,7 @@ bool RaytracingShadowPass::CreatePipelines(ID3D12Device5* device5, ID3D12Device*
 	}
 
 	// ---- global root signature: CBV b0 + root SRV t0 (TLAS) + UAV table u0
-	//    + root SRV t1 (per-instance alpha masks) ----
+	//    + root SRV t1 (per-instance alpha masks) + root SRV t2 (shared first hit) ----
 	{
 		D3D12_DESCRIPTOR_RANGE1 uavRange = {};
 		uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
@@ -333,7 +333,7 @@ bool RaytracingShadowPass::CreatePipelines(ID3D12Device5* device5, ID3D12Device*
 		uavRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
 		uavRange.OffsetInDescriptorsFromTableStart = 0;
 
-		D3D12_ROOT_PARAMETER1 parameters[4] = {};
+		D3D12_ROOT_PARAMETER1 parameters[5] = {};
 
 		parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 		parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -362,8 +362,16 @@ bool RaytracingShadowPass::CreatePipelines(ID3D12Device5* device5, ID3D12Device*
 		parameters[3].Descriptor.RegisterSpace = 0;
 		parameters[3].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_NONE;
 
+		// Shared main-view first-hit buffer. The main shadow pass consumes the AO/GI primary
+		// hit; the reflected-camera pass keeps the flag off and traces its own primary.
+		parameters[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+		parameters[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+		parameters[4].Descriptor.ShaderRegister = 2;
+		parameters[4].Descriptor.RegisterSpace = 0;
+		parameters[4].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_NONE;
+
 		D3D12_ROOT_SIGNATURE_DESC1 signatureDesc = {};
-		signatureDesc.NumParameters = 4;
+		signatureDesc.NumParameters = 5;
 		signatureDesc.pParameters = parameters;
 		signatureDesc.NumStaticSamplers = 0;
 		signatureDesc.pStaticSamplers = nullptr;
@@ -865,13 +873,19 @@ void RaytracingShadowPass::SetInstanceAlphaMasks(const std::vector<UINT>& masks)
 	mInstanceAlphaMasks->Unmap(0, nullptr);
 }
 
+void RaytracingShadowPass::SetInstanceMask(UINT mask)
+{
+	mPendingConstants.instanceMaskParams = DirectX::XMUINT4(mask, 0u, 0u, 0u);
+}
+
 void RaytracingShadowPass::SetShadowStrength(float strength)
 {
 	mShadowStrength = (strength < 0.0f) ? 0.0f : ((strength > 1.0f) ? 1.0f : strength);
 }
 
 void RaytracingShadowPass::Dispatch(ID3D12GraphicsCommandList4* commandList,
-	D3D12_GPU_VIRTUAL_ADDRESS tlasAddress, const D3D12_CPU_DESCRIPTOR_HANDLE& targetRtv)
+	D3D12_GPU_VIRTUAL_ADDRESS tlasAddress, const D3D12_CPU_DESCRIPTOR_HANDLE& targetRtv,
+	D3D12_GPU_VIRTUAL_ADDRESS firstHitAddress, bool useFirstHit)
 {
 	if (!mReady || !commandList || tlasAddress == 0)
 	{
@@ -900,6 +914,7 @@ void RaytracingShadowPass::Dispatch(ID3D12GraphicsCommandList4* commandList,
 	// is {radius, frame index, unused, unused}.
 	mPendingConstants.softShadowParams = {
 		mLightRadius, static_cast<float>(mFrameIndex % 64u), 0.0f, 0.0f};
+	mPendingConstants.instanceMaskParams.y = useFirstHit ? 1u : 0u;
 
 	mPendingDenoise.prevViewProj = mPrevViewProj;
 	mPendingDenoise.invViewProj = mPendingConstants.camera.invViewProj;
@@ -944,6 +959,11 @@ void RaytracingShadowPass::Dispatch(ID3D12GraphicsCommandList4* commandList,
 	commandList->SetComputeRootDescriptorTable(2, GpuDescriptor(DescriptorSlot::RawUav));
 	commandList->SetComputeRootShaderResourceView(
 		3, mInstanceAlphaMasks->GetGPUVirtualAddress());
+	// The shader only reads t2 when the flag above is set. Bind the real first-hit buffer
+	// for the main view; for the reflected view (or a fallback frame) bind a valid dummy
+	// buffer so the root SRV never contains an unset address.
+	commandList->SetComputeRootShaderResourceView(4,
+		firstHitAddress != 0 ? firstHitAddress : mConstants->GetGPUVirtualAddress());
 
 	commandList->SetPipelineState1(mStateObject.Get());
 
@@ -987,6 +1007,7 @@ void RaytracingShadowPass::Dispatch(ID3D12GraphicsCommandList4* commandList,
 
 	commandList->RSSetViewports(1, &viewport);
 	commandList->RSSetScissorRects(1, &scissor);
+	commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
 	D3D12_CPU_DESCRIPTOR_HANDLE historyRtv =
 		RenderTarget(writeIndex == 0u ? RenderTargetSlot::History0 : RenderTargetSlot::History1);

@@ -4,6 +4,7 @@
 #include "CrossWindow/Graphics.h"
 #include "GlassWall.h"
 #include "RaytracingAS.h"
+#include "RaytracingAOGI.h"
 #include "RaytracingShadow.h"
 #include "SdkMeshModel.h"
 #include "SpotLightConfig.h"
@@ -146,6 +147,13 @@ class Renderer
     bool mOrbiting = false;
     bool mPanning = false;
 
+    // Keep the eye slightly above the water plane so the orbit camera can never
+    // see the scene from underneath the ground.
+    static constexpr float kCameraGroundClearance = 0.05f;
+    float cameraFloorY() const;
+    float cameraPositionY() const;
+    void clampCameraOrbitToGround();
+
     struct
     {
         DirectX::XMFLOAT4X4 projectionMatrix;
@@ -160,6 +168,8 @@ class Renderer
         // x: elapsed time, y: 1 in the reflection pass (hide the mirrored moon disk),
         // z/w: 1 / width, 1 / height.
         DirectX::XMFLOAT4 skyParams;
+        // x: 1 when main-view AO/GI is enabled, y: GI strength, z: AO strength.
+        DirectX::XMFLOAT4 aoGiParams;
     } uboVS;
 
     struct alignas(16)
@@ -248,10 +258,20 @@ class Renderer
     // by InstanceID). The model is the only instance that uses alpha-tested geometry.
     UINT mModelInstanceId = 0;
     UINT mTlasInstanceCount = 0;
+    // Kept so a resize can re-apply the alpha masks after the shadow passes recreate
+    // their upload buffers.
+    std::vector<UINT> mShadowInstanceAlphaMasks;
 
     // Stage 4: ray traced shadows. Owns its pipeline, visibility target and composite.
     RaytracingShadowPass mShadowPass;
+    // A second resolve for the mirrored water camera, so the reflection target sees the
+    // same ray-traced shadows as the main view. It has its own temporal history.
+    RaytracingShadowPass mReflectionShadowPass;
     bool mRtShadowsEnabled = true;  // stage 4 ray traced shadows
+
+    // Stage 6: main-view ray traced AO + one-bounce diffuse GI.
+    RaytracingAOGIPass mAOGIPass;
+    bool mRtAOGIEnabled = true;
 
     ID3D12Device5* mDevice5;                   // null when the device cannot do DXR
     ID3D12GraphicsCommandList4* mCommandList4; // null when the list cannot be upgraded

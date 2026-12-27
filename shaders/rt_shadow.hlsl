@@ -1,7 +1,8 @@
 // Stage 5.1: ray traced *soft* shadows from a spherical area light.
 //
-// One primary ray per pixel finds the visible surface, then N shadow rays are traced
-// towards random points on the light sphere. The result is a continuous visibility value
+// The main-view pass consumes the shared first-hit surface published by the AO/GI primary
+// raygen; the reflected-camera pass still traces its own primary ray. N shadow rays are
+// traced towards random points on the light sphere. The result is a continuous visibility value
 // (1 = fully lit, 0 = fully occluded) plus the surface depth, which the temporal pass
 // needs for reprojection:
 //
@@ -29,6 +30,13 @@ struct ShadowLight
     float4 color;      // rgb: light colour
 };
 
+struct FirstHitSurface
+{
+    float4 normalAndValid; // xyz: world normal, w: 1 = valid hit, 0 = miss
+    float4 depthParams;    // x: primary hit distance, y: NDC z, z: eye distance
+    uint4 ids;             // x: material, y: instance, z: geometry, w: flags
+};
+
 cbuffer ShadowCB : register(b0)
 {
     ShadowCamera gCamera;
@@ -36,19 +44,25 @@ cbuffer ShadowCB : register(b0)
     // x: area light radius in world units (0 = hard shadow), y: frame index (drives the
     // per-frame noise rotation), z/w: unused.
     float4 gSoftShadow;
+    // x: TraceRay instance inclusion mask. y: 1 when the shared first-hit buffer is valid.
+    uint4 gInstanceMaskParams;
 };
 
 RaytracingAccelerationStructure gScene : register(t0);
 // Per-instance alpha geometry masks, indexed by InstanceID. Bit i set = geometry i is
 // alpha tested (skirt, hair), so shadow rays ignore hits on it.
 StructuredBuffer<uint> gInstanceAlphaMasks : register(t1);
+// Written by the main-view AO/GI primary raygen and consumed only when y of
+// gInstanceMaskParams is 1. The reflected-camera shadow pass does not use it.
+StructuredBuffer<FirstHitSurface> gFirstHit : register(t2);
 RWTexture2D<float4> gRawOutput : register(u0);
 
-// 8 samples: the noise this produces is what 5.2 (temporal) and 5.3 (spatial) remove.
-// Raising it costs linearly; with accumulation it is usually not worth it.
+// 5 samples: the noise this produces is what 5.2 (temporal) and 5.3 (spatial) remove.
+// Raising this to 8 did not fix the reported shadow flicker, so keep the original
+// Stage 6 sample budget; the flicker needs a separate diagnosis.
 // This constant is the single source of truth for the sample count: the loop below is
 // [unroll]ed over it, so C++ never uploads a sample count.
-static const uint kShadowSamples = 8;
+static const uint kShadowSamples = 5;
 static const float kPi = 3.14159265359f;
 
 struct ShadowPayload
@@ -122,7 +136,21 @@ void RayGenShadow()
     payload.visibility = 1.0f;
     payload.kind = 0u;
 
-    TraceRay(gScene, 0, 0xFF, 0, 0, 0, primary, payload);
+    if (gInstanceMaskParams.y != 0u)
+    {
+        // AO/GI's primary pass already traced this pixel with the same main camera and
+        // model+water mask. A valid hit supplies its ray distance; a miss stays -1.
+        const uint pixelIndex = pixel.y * dimensions.x + pixel.x;
+        const FirstHitSurface firstHit = gFirstHit[pixelIndex];
+        if (firstHit.normalAndValid.w > 0.5f)
+        {
+            payload.hitDistance = firstHit.depthParams.x;
+        }
+    }
+    else
+    {
+        TraceRay(gScene, 0, gInstanceMaskParams.x, 0, 0, 0, primary, payload);
+    }
 
     if (payload.hitDistance <= 0.0f)
     {
@@ -175,7 +203,7 @@ void RayGenShadow()
         shadowPayload.kind = 1u;
 
         // Only the visibility flag matters, so stop at the first occluder.
-        TraceRay(gScene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFF, 0, 0, 0,
+    TraceRay(gScene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, gInstanceMaskParams.x, 0, 0, 0,
             shadowRay, shadowPayload);
 
         lit += shadowPayload.visibility;
