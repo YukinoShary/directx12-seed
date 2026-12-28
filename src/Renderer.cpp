@@ -84,7 +84,6 @@ Renderer::Renderer(xwin::Window& window)
 
     initializeAPI(window);
     initializeResources();
-    setupCommands();
     tStart = std::chrono::high_resolution_clock::now();
 }
 
@@ -182,6 +181,12 @@ void Renderer::initializeAPI(xwin::Window& window)
     // Sync
     ThrowIfFailed(
         mDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&mFence)));
+    mFenceValue = 0;
+    mFenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+    if (mFenceEvent == nullptr)
+    {
+        ThrowIfFailed(HRESULT_FROM_WIN32(GetLastError()));
+    }
 
     // Create Swapchain
     const xwin::WindowDesc wdesc = window.getDesc();
@@ -243,10 +248,9 @@ void Renderer::destroyAPI()
     D3D12_RLDO_FLAGS flags =
         D3D12_RLDO_SUMMARY | D3D12_RLDO_DETAIL | D3D12_RLDO_IGNORE_INTERNAL;
 
-    mDebugDevice->ReportLiveDeviceObjects(flags);
-
     if (mDebugDevice)
     {
+        mDebugDevice->ReportLiveDeviceObjects(flags);
         mDebugDevice->Release();
         mDebugDevice = nullptr;
     }
@@ -512,7 +516,7 @@ void Renderer::initializeResources()
         samplerDesc.RegisterSpace = 0;
         samplerDesc.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
-        D3D12_ROOT_PARAMETER1 rootParameters[7] = {};
+        D3D12_ROOT_PARAMETER1 rootParameters[8] = {};
         rootParameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         rootParameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         rootParameters[0].Descriptor.ShaderRegister = 0;
@@ -557,6 +561,13 @@ void Renderer::initializeResources()
         rootParameters[6].Descriptor.ShaderRegister = 4;
         rootParameters[6].Descriptor.RegisterSpace = 0;
         rootParameters[6].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_NONE;
+
+        // Linearized ray-traced shadow visibility, read as StructuredBuffer<float> at t5.
+        rootParameters[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        rootParameters[7].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        rootParameters[7].Descriptor.ShaderRegister = 5;
+        rootParameters[7].Descriptor.RegisterSpace = 0;
+        rootParameters[7].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_NONE;
 
         D3D12_VERSIONED_ROOT_SIGNATURE_DESC rootSignatureDesc;
         rootSignatureDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
@@ -668,6 +679,25 @@ void Renderer::initializeResources()
     if (!mGlassWall.LoadConfigFromJson("config\\glasswall.json"))
     {
         std::cerr << "[GlassWall] config\\glasswall.json not loaded, using defaults\n";
+    }
+
+    // One-element linear visibility fallback; the model shader loads this when ray-traced
+    // shadows are unavailable instead of reading an unbound root SRV.
+    {
+        mShadowVisibilityFallback = AccelerationStructure::CreateGpuBuffer(
+            mDevice, 16u, D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ, L"Shadow visibility fallback",
+            D3D12_HEAP_TYPE_UPLOAD);
+        if (!mShadowVisibilityFallback)
+        {
+            throw std::runtime_error("Failed to create shadow visibility fallback buffer");
+        }
+        void* mapped = nullptr;
+        const D3D12_RANGE readRange = {0, 0};
+        ThrowIfFailed(mShadowVisibilityFallback->Map(0, &readRange, &mapped));
+        const float one = 1.0f;
+        memcpy(mapped, &one, sizeof(one));
+        mShadowVisibilityFallback->Unmap(0, nullptr);
     }
 
     // ---- Dynamic spotlight data: CPU upload buffer, read as StructuredBuffer<t3> ----
@@ -1471,13 +1501,6 @@ void Renderer::initializeResources()
     {
         mFenceValue = 1;
 
-        // Create an event handle to use for frame synchronization.
-        mFenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-        if (mFenceEvent == nullptr)
-        {
-            ThrowIfFailed(HRESULT_FROM_WIN32(GetLastError()));
-        }
-
         // Wait for the command list to execute; we are reusing the same command
         // list in our main loop but for now, we just want to wait for setup to
         // complete before continuing.
@@ -1508,8 +1531,41 @@ void Renderer::destroyResources()
         mLightBuffer->Unmap(0, nullptr);
         mMappedLightBuffer = nullptr;
     }
+    if (mMaterialBuffer && mMappedMaterialBuffer)
+    {
+        mMaterialBuffer->Unmap(0, nullptr);
+        mMappedMaterialBuffer = nullptr;
+    }
+    mMappedUniformBuffer = nullptr;
+
+    const auto release = [](auto*& pointer)
+    {
+        if (pointer)
+        {
+            pointer->Release();
+            pointer = nullptr;
+        }
+    };
+    // Pipeline states and root signatures are plain COM pointers in this renderer.
+    release(mPipelineState);
+    release(mTransparentPipelineState);
+    release(mDepthOnlyPipelineState);
+    release(mSkyPipelineState);
+    release(mWaterPipelineState);
+    release(mGlassPipelineState);
+    release(mTonemapPipelineState);
+    release(mRootSignature);
+    release(mWaterRootSignature);
+    release(mTonemapRootSignature);
+    release(mUniformBuffer);
+    release(mMaterialBuffer);
+    release(mUniformBufferHeap);
+
     // Sync
-    CloseHandle(mFenceEvent);
+    if (mFenceEvent)
+    {
+        CloseHandle(mFenceEvent);
+    }
 
 }
 
@@ -1746,6 +1802,8 @@ void Renderer::setupCommands()
         // resource; binding it at the start of the frame would be a state-tracking error.
         mCommandList->SetGraphicsRootShaderResourceView(
             6, mUniformBuffer->GetGPUVirtualAddress());
+        mCommandList->SetGraphicsRootShaderResourceView(
+            7, mShadowVisibilityFallback->GetGPUVirtualAddress());
     };
     bindSceneTables();
 
@@ -1803,10 +1861,10 @@ void Renderer::setupCommands()
     }
     const DirectX::XMMATRIX view = DirectX::XMMatrixLookAtLH(
         cameraPositionWS, camTarget, DirectX::XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f));
-    const DirectX::XMMATRIX projection = DirectX::XMMatrixPerspectiveFovLH(
-        DirectX::XMConvertToRadians(45.0f),
-        static_cast<float>(mWidth) / static_cast<float>(mHeight), 0.01f,
-        1024.0f);
+	const DirectX::XMMATRIX projection = DirectX::XMMatrixPerspectiveFovLH(
+		DirectX::XMConvertToRadians(45.0f),
+		static_cast<float>(mWidth) / static_cast<float>(mHeight), 0.05f,
+		1024.0f);
     // The shadow pass unprojects the same view * projection the rasteriser uses.
     {
         DirectX::XMFLOAT4 eye;
@@ -1842,6 +1900,13 @@ void Renderer::setupCommands()
         1.0f / static_cast<float>(mWidth), 1.0f / static_cast<float>(mHeight)};
     uboVS.aoGiParams = {aoGiAvailable ? 1.0f : 0.0f, 1.0f, 1.0f,
         static_cast<float>(mWidth)};
+    const SpotLightConfig::Output& shadowLight = mLightConfig.GetOutput();
+    const bool mainShadowVisibilityAvailable =
+        mRtShadowsEnabled && mShadowPass.IsReady() && mTlas.IsValid();
+    const bool reflectionShadowVisibilityAvailable =
+        mRtShadowsEnabled && mReflectionShadowPass.IsReady() && mTlas.IsValid();
+    uboVS.shadowParams = {mainShadowVisibilityAvailable ? 1.0f : 0.0f,
+        shadowLight.shadow.y, 0.0f, 0.0f};
 
     // ---- Planar reflection camera ----
     // Mirror the world about the water plane (world y = mModel.GetYOffset()). Rendering
@@ -1887,6 +1952,8 @@ void Renderer::setupCommands()
     // AO/GI is main-view only in this revision; the mirrored model keeps neutral AO=1,
     // GI=0 until a mirrored AO/GI resolve is added.
     reflectionUbo.aoGiParams = {0.0f, 0.0f, 0.0f, 0.0f};
+    reflectionUbo.shadowParams = {reflectionShadowVisibilityAvailable ? 1.0f : 0.0f,
+        shadowLight.shadow.y, 0.0f, 0.0f};
     // The water shader supplies its own stretched moon glint; do not also draw the
     // undeformed moon disk into the mirror image.
     reflectionUbo.skyParams.y = 1.0f;
@@ -2205,12 +2272,9 @@ void Renderer::setupCommands()
         mCommandList->SetPipelineState(mSkyPipelineState);
         mCommandList->DrawInstanced(3, 1, 0, 0);
 
-        mCommandList->SetPipelineState(mPipelineState);
-        drawModel(reflectedEye);
-
-        // Resolve ray-traced shadows for the mirrored camera and composite them into the
-        // reflection before drawing glass. The reflection camera is below the water plane,
-        // so this pass excludes the water instance (see SetInstanceMask at initialization).
+        // Resolve mirrored-camera shadows before drawing the reflected model so the model
+        // shader can apply visibility only to its direct spotlight term. The reflection
+        // camera is below the water plane, so this pass excludes the water instance.
         if (mRtShadowsEnabled && mReflectionShadowPass.IsReady() && mTlas.IsValid())
         {
             const SpotLightConfig::Output& light = mLightConfig.GetOutput();
@@ -2219,11 +2283,24 @@ void Renderer::setupCommands()
             mReflectionShadowPass.SetLightRadius(light.shadow.x);
             mReflectionShadowPass.SetShadowStrength(light.shadow.y);
             mReflectionShadowPass.Dispatch(mCommandList4, mTlas.GetGpuAddress(),
-                reflectionRtvHandle);
+                reflectionRtvHandle, 0, false, false);
         }
 
-        // The glass wall is part of the mirrored scene; like the main pass, it is drawn
-        // after the shadow composite so the shadow mask does not darken it.
+        // The shadow pass changed the root signature, descriptor heap and root arguments.
+        // Restore the mirrored camera's scene state and bind its linear visibility buffer.
+        mCommandList->SetGraphicsRootSignature(mRootSignature);
+        bindSceneTables();
+        mCommandList->SetGraphicsRootConstantBufferView(0, uboAddress + uboStride);
+        if (reflectionShadowVisibilityAvailable)
+        {
+            mCommandList->SetGraphicsRootShaderResourceView(
+                7, mReflectionShadowPass.GetVisibilityBufferAddress());
+        }
+        mCommandList->SetPipelineState(mPipelineState);
+        drawModel(reflectedEye);
+
+        // The glass wall is part of the mirrored scene; it does not consume the model
+        // shadow visibility buffer.
         drawGlass(reflectionRtvHandle, dsvHandle, uboAddress + uboStride * 3);
 
         D3D12_RESOURCE_BARRIER reflectionToSrv = {};
@@ -2246,6 +2323,26 @@ void Renderer::setupCommands()
         mAOGIPass.SetLight(mLightConfig.GetOutput());
         mAOGIPass.Dispatch(mCommandList4, mTlas.GetGpuAddress(),
             mShadowPass.GetInstanceAlphaMasksAddress());
+    }
+
+    // ---- Main-view shadows for the direct spotlight term ----
+    // Resolve visibility before drawing the main model. model_lit consumes the linear
+    // buffer; the whole-HDR shadow composite is intentionally not used for this path.
+    if (mRtShadowsEnabled && mShadowPass.IsReady() && mTlas.IsValid())
+    {
+        const SpotLightConfig::Output& light = mLightConfig.GetOutput();
+        mShadowPass.SetLight(
+            {light.position.x, light.position.y, light.position.z}, 1.0f);
+        mShadowPass.SetLightRadius(light.shadow.x);
+        mShadowPass.SetShadowStrength(light.shadow.y);
+
+        D3D12_CPU_DESCRIPTOR_HANDLE shadowTarget(mRtvHeap->GetCPUDescriptorHandleForHeapStart());
+        shadowTarget.ptr += static_cast<SIZE_T>(backbufferCount) * mRtvDescriptorSize;
+        const D3D12_GPU_VIRTUAL_ADDRESS firstHitAddress =
+            aoGiDispatched ? mAOGIPass.GetFirstHitBufferAddress() : 0;
+        const bool useFirstHit = aoGiDispatched && firstHitAddress != 0;
+        mShadowPass.Dispatch(mCommandList4, mTlas.GetGpuAddress(), shadowTarget,
+            firstHitAddress, useFirstHit, false);
     }
 
     // ---- Main pass: sky, model and water into the HDR target ----
@@ -2276,14 +2373,19 @@ void Renderer::setupCommands()
     mCommandList->ClearDepthStencilView(
         dsvHandle, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
 
-    // Restore the main scene state: the reflection pass may have ended in the shadow
-    // composite or glass root signature/descriptor-heap state.
+    // Restore the main scene state: the reflection pass may have ended in its shadow
+    // resolve or glass root signature/descriptor-heap state.
     mCommandList->SetGraphicsRootSignature(mRootSignature);
     bindSceneTables();
     if (aoGiAvailable)
     {
         mCommandList->SetGraphicsRootShaderResourceView(
             6, mAOGIPass.GetResolvedBufferAddress());
+    }
+    if (mainShadowVisibilityAvailable)
+    {
+        mCommandList->SetGraphicsRootShaderResourceView(
+            7, mShadowPass.GetVisibilityBufferAddress());
     }
 
     mCommandList->SetGraphicsRootConstantBufferView(0, uboAddress);
@@ -2326,25 +2428,7 @@ void Renderer::setupCommands()
         mCommandList->DrawIndexedInstanced(kGroundIndexCount, 1, 0, 0, 0);
     }
 
-    // ---- Ray traced shadows (stage 4) ----
-    if (mRtShadowsEnabled && mShadowPass.IsReady() && mTlas.IsValid())
-    {
-        const SpotLightConfig::Output& light = mLightConfig.GetOutput();
-        mShadowPass.SetLight(
-            {light.position.x, light.position.y, light.position.z}, 1.0f);
-        mShadowPass.SetLightRadius(light.shadow.x);
-        mShadowPass.SetShadowStrength(light.shadow.y);
-
-        D3D12_CPU_DESCRIPTOR_HANDLE shadowTarget(mRtvHeap->GetCPUDescriptorHandleForHeapStart());
-        shadowTarget.ptr += static_cast<SIZE_T>(backbufferCount) * mRtvDescriptorSize;
-        const D3D12_GPU_VIRTUAL_ADDRESS firstHitAddress =
-            aoGiDispatched ? mAOGIPass.GetFirstHitBufferAddress() : 0;
-        const bool useFirstHit = aoGiDispatched && firstHitAddress != 0;
-        mShadowPass.Dispatch(mCommandList4, mTlas.GetGpuAddress(), shadowTarget,
-            firstHitAddress, useFirstHit);
-    }
-
-    // ---- Glass wall (alpha blended, after the RT shadow composite) ----
+    // ---- Glass wall (alpha blended, after the RT shadow resolve) ----
     drawGlass(hdrRtvHandle, dsvHandle, uboAddress + uboStride * 2);
 
 
@@ -2719,14 +2803,11 @@ void Renderer::resize(unsigned width, unsigned height)
 
 void Renderer::render()
 {
-    // Framelimit set to 60 fps
+    // Present(1) paces the swapchain; do not busy-wait here. The previous 60 fps software
+    // limiter returned immediately and spun in the main loop on every early frame.
     tEnd = std::chrono::high_resolution_clock::now();
     float time =
         std::chrono::duration<float, std::milli>(tEnd - tStart).count();
-    if (time < (1000.0f / 60.0f))
-    {
-        return;
-    }
     tStart = std::chrono::high_resolution_clock::now();
 
     mElapsedTime += 0.001f * time;

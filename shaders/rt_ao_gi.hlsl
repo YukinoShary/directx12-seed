@@ -10,10 +10,10 @@
 //   gRawColor = (GI.r, GI.g, GI.b, AO)
 //   gRawDepth = (NDC z, eye distance, hit flag, unused)
 //
-// The water surface is not shaded here. Primary rays include the water plane and publish
-// a shared first-hit surface for the main shadow pass; GI rays still exclude water. AO
-// rays also include the water plane so downward hemisphere rays are correctly occluded.
-// The water's own reflection stays in water.frag.hlsl.
+// Primary, AO and GI rays all include the water plane. Water has no model material entry:
+// it occludes AO rays and acts as a diffuse GI bounce surface using the water body colour.
+// Its own shading (Fresnel reflection, ripples, moon glint) stays in water.frag.hlsl, and
+// AO/GI raw output for water primary pixels remains neutral.
 
 struct GeometryData
 {
@@ -87,9 +87,12 @@ RWTexture2D<float4> gRawColor : register(u0);
 RWTexture2D<float4> gRawDepth : register(u1);
 RWStructuredBuffer<FirstHitSurface> gFirstHit : register(u2);
 
-static const uint kAOSamples = 2u;
-static const uint kGISamples = 1u;
+static const uint kAOSamples = 4u;
+static const uint kGISamples = 2u;
 static const float kPi = 3.14159265359f;
+// Keep in sync with deepColor in water.frag.hlsl. This is the water body's diffuse
+// bounce albedo; the water's Fresnel reflection is not part of the diffuse GI bounce.
+static const float3 kWaterBounceAlbedo = float3(0.006f, 0.014f, 0.028f);
 
 // Degenerate triangles can carry a zero interpolated normal. Normalising that produces
 // NaNs, which must never be used as TraceRay directions. Prefer the interpolation and
@@ -161,8 +164,11 @@ uint PcgHash(uint v)
 
 float2 Random2(uint2 pixel, uint frame, uint sampleIndex)
 {
-    uint seed = pixel.x + pixel.y * 8192u + frame * 65537u + sampleIndex * 9781u + 0x9E3779B9u;
-    uint h1 = PcgHash(seed);
+    // Nested hashing avoids the additive packing alias. With the old
+    // pixel.x + pixel.y * 8192 + frame * 65537 layout, (x, y, frame) and
+    // (x + 1, y + 8, frame - 1) produced identical samples, creating a noise
+    // field that slid diagonally every frame.
+    uint h1 = PcgHash(pixel.x + PcgHash(pixel.y + PcgHash(frame + PcgHash(sampleIndex))));
     uint h2 = PcgHash(h1 ^ 0x85EBCA6Bu);
     return float2(h1, h2) * (1.0f / 4294967295.0f);
 }
@@ -227,22 +233,29 @@ void FetchHitSurface(in BuiltInTriangleIntersectionAttributes attributes,
                                attributes.barycentrics.x, attributes.barycentrics.y);
     const float3 interpolatedNormal = n0 * bary.x + n1 * bary.y + n2 * bary.z;
     const float3 triangleNormal = cross(p1 - p0, p2 - p0);
-    const float3 localNormal = SafeNormalize(interpolatedNormal,
-        SafeNormalize(triangleNormal, float3(0.0f, 1.0f, 0.0f)));
+    const float3 localNormal = SafeNormalize(triangleNormal,
+        SafeNormalize(interpolatedNormal, float3(0.0f, 1.0f, 0.0f)));
 
     // The instance transform is an orthogonal Z-mirror + translation, so transforming the
     // normal with the same 3x3 matrix is valid (inverse-transpose == matrix for this case).
-    worldNormal = SafeNormalize(mul((float3x3)ObjectToWorld3x4(), localNormal),
+    const float3 geometricNormal = SafeNormalize(
+        mul((float3x3)ObjectToWorld3x4(), localNormal),
         float3(0.0f, 1.0f, 0.0f));
     worldPosition = WorldRayOrigin() + WorldRayDirection() * RayTCurrent();
+    // Geometry is rendered with culling off, so a cloth/hair back face can be hit with a
+    // normal pointing into the mesh. Face the geometric normal toward the ray origin so
+    // primary shading and the AO/GI ray origins use the visible side of the surface.
+    worldNormal = (dot(geometricNormal, WorldRayOrigin() - worldPosition) < 0.0f)
+        ? -geometricNormal
+        : geometricNormal;
     materialIndex = gd.materialIndex;
 }
 
-float3 ComputeBounceRadiance(float3 worldPosition, float3 worldNormal, uint materialIndex)
+float3 ComputeBounceRadianceFromAlbedo(float3 worldPosition, float3 worldNormal,
+    float3 albedoIn)
 {
     worldNormal = SafeNormalize(worldNormal, float3(0.0f, 1.0f, 0.0f));
-    const MaterialData material = gMaterialData[materialIndex];
-    const float3 albedo = max(material.albedo.rgb, 0.0f);
+    const float3 albedo = max(albedoIn, 0.0f);
 
     const float3 lightPosition = gLight.position.xyz;
     const float3 toLight = lightPosition - worldPosition;
@@ -271,6 +284,12 @@ float3 ComputeBounceRadiance(float3 worldPosition, float3 worldNormal, uint mate
     // at the bounce hit in this first version, so a nominal shadow is not represented here.
     const float3 direct = lightColor * 0.40f * ndotl;
     return min(albedo * direct * gGIParams.x, 4.0f);
+}
+
+float3 ComputeBounceRadiance(float3 worldPosition, float3 worldNormal, uint materialIndex)
+{
+    const MaterialData material = gMaterialData[materialIndex];
+    return ComputeBounceRadianceFromAlbedo(worldPosition, worldNormal, material.albedo.rgb);
 }
 
 [shader("raygeneration")]
@@ -315,8 +334,14 @@ void RayGenAOGI()
 
     const bool primaryIsWater = (gInstanceData[primaryPayload.instanceId].flags & 1u) != 0u;
     const float3 surfacePosition = primaryPayload.hitPosition;
-    const float3 surfaceNormal = SafeNormalize(primaryPayload.worldNormal,
+    float3 surfaceNormal = SafeNormalize(primaryPayload.worldNormal,
         float3(0.0f, 1.0f, 0.0f));
+    // FirstHitSurface is consumed by the AO/GI and shadow spatial filters, so ensure its
+    // world normal always points toward the main camera even on back-facing geometry.
+    if (dot(surfaceNormal, gCamera.position.xyz - surfacePosition) < 0.0f)
+    {
+        surfaceNormal = -surfaceNormal;
+    }
     const float4 clip = mul(float4(surfacePosition, 1.0f), gCamera.viewProj);
     const float ndcZ = clip.z / max(clip.w, 1e-5f);
     const float eyeDistance = length(surfacePosition - gCamera.position.xyz);
@@ -351,6 +376,10 @@ void RayGenAOGI()
     {
         const float2 r = Random2(pixel, frame, 11u + aoSample);
         const float3 sampleDirection = CosineHemisphere(r, surfaceNormal);
+        if (dot(sampleDirection, surfaceNormal) <= 0.0f)
+        {
+            continue;   // never trace a sample below the visible-side normal
+        }
 
         RayDesc aoRay;
         aoRay.Origin = surfacePosition + surfaceNormal * originBias;
@@ -378,6 +407,10 @@ void RayGenAOGI()
     {
         const float2 r = Random2(pixel, frame, 101u + giSample);
         const float3 sampleDirection = CosineHemisphere(r, surfaceNormal);
+        if (dot(sampleDirection, surfaceNormal) <= 0.0f)
+        {
+            continue;   // never trace a sample below the visible-side normal
+        }
 
         RayDesc giRay;
         giRay.Origin = surfacePosition + surfaceNormal * originBias;
@@ -437,14 +470,16 @@ void ClosestHitAOGI(inout AOGIPayload payload, in BuiltInTriangleIntersectionAtt
 
     if ((gInstanceData[payload.instanceId].flags & 1u) != 0u)
     {
-        // The primary mask includes the water plane so it matches the main shadow primary
-        // mask. Water has no diffuser geometry entry; record its plane hit and let the
-        // raygen return neutral AO/GI values.
-        if (payload.kind == 0u)
+        // The water plane has no geometry/material table entry. Record its plane hit for
+        // the primary ray (shared first-hit) and let GI rays bounce off the water body.
+        // AO rays already returned above with occluded = 1.
+        payload.hitPosition = WorldRayOrigin() + WorldRayDirection() * RayTCurrent();
+        payload.worldNormal = float3(0.0f, 1.0f, 0.0f);
+        payload.materialIndex = 0xFFFFFFFFu;
+        if (payload.kind == 2u)
         {
-            payload.hitPosition = WorldRayOrigin() + WorldRayDirection() * RayTCurrent();
-            payload.worldNormal = float3(0.0f, 1.0f, 0.0f);
-            payload.materialIndex = 0xFFFFFFFFu;
+            payload.bounceRadiance = ComputeBounceRadianceFromAlbedo(
+                payload.hitPosition, payload.worldNormal, kWaterBounceAlbedo);
         }
         return;
     }

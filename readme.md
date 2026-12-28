@@ -13,29 +13,35 @@ Personal work in progress, not a production renderer.
 | 1 | Expose the model's per-subset geometry | Done |
 | 2 | Bottom-level acceleration structures (BLAS) | Done |
 | 3 | Top-level acceleration structure (TLAS) and ray generation | Done |
-| 4 | Ray-traced hard shadows and screen-space shadow composite | Done |
+| 4 | Ray-traced hard shadows with direct-light visibility | Done |
 | 4.5 | Shadow refinements: alpha-tested geometry, runtime shadow strength, configurable spotlight | Done |
 | 5 | Soft shadows, temporal accumulation and spatial bilateral denoise | Done |
 | 6 | Ray-traced ambient occlusion / one-bounce GI | Done |
 | 7 | Ray-traced reflections | Planned |
+| 8 | Water pass rewrite (replacement approach TBD) | Planned |
 
 ## Features
 
 - DXR shadow pipeline: BLAS/TLAS, raygen/miss/hit-group pipeline, hard and soft shadows
   (5-sample spherical area light), per-instance alpha-tested geometry masks, temporal
-  history with reprojection, and a 3x3 depth-aware spatial filter.
+  history with reprojection, and a 3x3 depth-aware spatial filter. The model shader applies
+  the resolved visibility only to the direct spotlight diffuse/specular terms; ambient, GI
+  and emissive light are no longer dimmed by a whole-HDR shadow composite.
 - Configurable spotlight loaded from JSON and shown in a bottom-left control panel with
   sliders and editable numeric fields.
 - Procedural night sky and moon, reflective water with a mirrored planar reflection pass,
   and a configurable alpha-blended glass wall. The water reflection has its own
-  ray-traced shadow resolve so reflected surfaces are shadowed as well.
+  ray-traced shadow resolve so reflected surfaces are shadowed as well. The current water
+  pass is a temporary implementation; it will be replaced by a different solution in a
+  later stage.
 - Linear HDR scene target with a tonemap pass, followed by the spotlight UI overlay.
 - Static posed SDKMESH character with toon materials and ray-traced shadows.
-- Ray-traced ambient occlusion and one-bounce diffuse GI for the main view: short
-  cosine-weighted AO rays and a long GI bounce ray per pixel, per-subset material/geometry
-  tables, temporal reprojection with a running average (up to 64 frames), and a 5x5
-  depth- and normal-aware spatial filter. Camera motion keeps the history that still
-  reprojects instead of clearing the whole screen.
+- Ray-traced ambient occlusion and one-bounce diffuse GI for the main view: four
+  cosine-weighted AO rays and two GI rays per pixel, per-subset material/geometry tables,
+  temporal reprojection with four-tap depth/normal-validated history and a running average
+  (up to 256 frames), plus four adaptive 5x5 a-trous spatial passes using surface-plane
+  distance and world-normal weights. AO and GI keep separate histories, so a light edit
+  only resets GI.
 - Shared main-view first hit: the AO/GI primary raygen writes world normal, material /
   instance / geometry IDs and hit depth/distance to a shared buffer. The main shadow pass
   consumes that hit instead of tracing its own primary ray; the reflected-camera shadow
@@ -45,11 +51,12 @@ Personal work in progress, not a production renderer.
 Per frame:
 
 ```text
-reflection pass (sky -> model -> RT shadow composite -> glass)
+reflection pass (sky -> reflection RT shadow resolve -> model -> glass)
 -> AO/GI pass (main camera primary -> publish shared first hit
-               -> AO/GI -> temporal -> spatial -> linear resolved buffer)
--> main pass (sky -> model with AO/GI -> water
-              -> main RT shadow resolve using shared first hit -> glass)
+               -> AO/GI -> temporal/history -> spatial a-trous -> linear resolved buffer)
+-> main pass (main RT shadow resolve using shared first hit
+              -> sky -> model with AO/GI + direct shadow
+              -> water -> glass)
 -> tonemap -> spotlight UI
 ```
 
@@ -111,9 +118,15 @@ project still runs without DXR support.
 
 - Stage 7 (RT reflections) is planned, not implemented.
 - Stage 6 AO/GI is main-view only; the mirrored model keeps neutral AO/GI values.
+- Ray-traced spotlight shadows are applied to the model's direct lighting only; the water
+  surface, glass wall and sky do not consume the shadow visibility buffer.
 - GI bounce albedo uses per-subset diffuse * ambient constants rather than diffuse textures,
   bounce hits do not trace shadow rays, and water/glass are not shaded with AO/GI.
-- Water uses a planar reflection, not ray-traced reflection.
+  The water plane is a GI bounce surface with the same deep body colour as the water
+  shader; its Fresnel reflection and ripples are not part of the diffuse bounce.
+- The current water pass uses a planar reflection, not ray-traced reflection. It is a
+  temporary implementation scheduled for a rewrite with a different solution (Stage 8);
+  the GI water bounce uses the current water body colour and will be revisited then.
 - The glass wall uses an analytic sky/moon reflection and is not in the TLAS, so it does not
   cast ray-traced shadows.
 - Moonlight is a flat ambient term and does not cast shadows; the current character is a

@@ -28,6 +28,9 @@ namespace
 	const UINT kMaxShadowInstances = 256;
 
 	const DXGI_FORMAT kVisibilityFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+	// The ray-generated NDC z used for reprojection has the same half-float precision
+	// problem as AO/GI; history and resolved visibility can stay 16-bit.
+	const DXGI_FORMAT kRawVisibilityFormat = DXGI_FORMAT_R32G32B32A32_FLOAT;
 
 	// Payload of the shadow shaders: hit distance, visibility flag and the ray kind.
 	const UINT kMaxPayloadBytes = 12;
@@ -78,10 +81,12 @@ void RaytracingShadowPass::Release()
 	mHistory[0].reset();
 	mHistory[1].reset();
 	mResolvedTarget.reset();
+	mVisibilityBuffer.reset();
 	mRawState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 	mHistoryState[0] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 	mHistoryState[1] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 	mResolvedState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	mVisibilityBufferState = D3D12_RESOURCE_STATE_COMMON;
 	mHistoryValid = false;
 	mHistoryIndex = 0;
 	mHasPreviousFrame = false;
@@ -90,11 +95,13 @@ void RaytracingShadowPass::Release()
 	mHeap.Reset();
 	mRtvHeap.Reset();
 	mCompositePipelineState.Reset();
+	mCopyPipelineState.Reset();
 	mSpatialPipelineState.Reset();
 	mTemporalPipelineState.Reset();
 	mStateObjectProps.Reset();
 	mStateObject.Reset();
 	mCompositeRootSignature.Reset();
+	mCopyRootSignature.Reset();
 	mDenoiseRootSignature.Reset();
 	mSpatialRootSignature.Reset();
 	mRootSignature.Reset();
@@ -138,6 +145,12 @@ bool RaytracingShadowPass::Initialize(ID3D12Device5* device5, ID3D12Device* devi
 	if (!CreateCompositePipeline(device, contentRoot))
 	{
 		printf("[RT] shadow pass: could not create the composite pipeline\n");
+		Release();
+		return false;
+	}
+	if (!CreateVisibilityCopyPipeline(device, contentRoot))
+	{
+		printf("[RT] shadow pass: could not create the visibility copy pipeline\n");
 		Release();
 		return false;
 	}
@@ -203,11 +216,11 @@ bool RaytracingShadowPass::CreateTargets(ID3D12Device* device, UINT width, UINT 
 	D3D12_HEAP_PROPERTIES heapProperties = {};
 	heapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
 
-	// Four full-resolution RGBA16F targets: raw (raygen), two history buffers (ping-pong)
-	// and the resolved output. Only the raw one is written as a UAV; the other three are
-	// render targets of the resolve passes, so they do not need the UAV flag.
-	const auto createTarget = [&](const wchar_t* name, bool allowUav, bool allowRenderTarget,
-		D3D12ResourcePtr& out) -> bool
+	// Four full-resolution targets: a 128-bit raw target (raygen), two RGBA16F history
+	// buffers (ping-pong) and an RGBA16F resolved output. Only the raw one is written as a
+	// UAV; the other three are render targets of the resolve passes.
+	const auto createTarget = [&](const wchar_t* name, DXGI_FORMAT format, bool allowUav,
+		bool allowRenderTarget, D3D12ResourcePtr& out) -> bool
 	{
 		D3D12_RESOURCE_DESC description = {};
 		description.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -215,7 +228,7 @@ bool RaytracingShadowPass::CreateTargets(ID3D12Device* device, UINT width, UINT 
 		description.Height = height;
 		description.DepthOrArraySize = 1;
 		description.MipLevels = 1;
-		description.Format = kVisibilityFormat;
+		description.Format = format;
 		description.SampleDesc.Count = 1;
 		description.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 		// ALLOW_RENDER_TARGET is mandatory for the resolve passes: a resource created without
@@ -242,10 +255,18 @@ bool RaytracingShadowPass::CreateTargets(ID3D12Device* device, UINT width, UINT 
 		return true;
 	};
 
-	if (!createTarget(L"RT shadow raw", true, false, mRawTarget) ||
-		!createTarget(L"RT shadow history 0", false, true, mHistory[0]) ||
-		!createTarget(L"RT shadow history 1", false, true, mHistory[1]) ||
-		!createTarget(L"RT shadow resolved", false, true, mResolvedTarget))
+	if (!createTarget(L"RT shadow raw", kRawVisibilityFormat, true, false, mRawTarget) ||
+		!createTarget(L"RT shadow history 0", kVisibilityFormat, false, true, mHistory[0]) ||
+		!createTarget(L"RT shadow history 1", kVisibilityFormat, false, true, mHistory[1]) ||
+		!createTarget(L"RT shadow resolved", kVisibilityFormat, false, true, mResolvedTarget))
+	{
+		return false;
+	}
+	mVisibilityBuffer = AccelerationStructure::CreateGpuBuffer(device,
+		static_cast<UINT64>(width) * height * sizeof(float),
+		D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+		D3D12_RESOURCE_STATE_COMMON, L"RT shadow linear visibility buffer");
+	if (!mVisibilityBuffer)
 	{
 		return false;
 	}
@@ -254,6 +275,7 @@ bool RaytracingShadowPass::CreateTargets(ID3D12Device* device, UINT width, UINT 
 	mHistoryState[0] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 	mHistoryState[1] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 	mResolvedState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	mVisibilityBufferState = D3D12_RESOURCE_STATE_COMMON;
 
 	// Descriptor heaps: the shader-visible one holds the UAV + four SRVs, the RTV heap the
 	// three render targets. Keeping them separate means the RTV handles never end up in a
@@ -280,19 +302,20 @@ bool RaytracingShadowPass::CreateTargets(ID3D12Device* device, UINT width, UINT 
 	mRtvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 
 	D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
-	uavDesc.Format = kVisibilityFormat;
+	uavDesc.Format = kRawVisibilityFormat;
 	uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
 	device->CreateUnorderedAccessView(mRawTarget.get(), nullptr, &uavDesc,
 		CpuDescriptor(DescriptorSlot::RawUav));
 
 	D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-	srvDesc.Format = kVisibilityFormat;
+	srvDesc.Format = kRawVisibilityFormat;
 	srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
 	srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 	srvDesc.Texture2D.MipLevels = 1;
 
 	device->CreateShaderResourceView(mRawTarget.get(), &srvDesc,
 		CpuDescriptor(DescriptorSlot::RawSrv));
+	srvDesc.Format = kVisibilityFormat;
 	device->CreateShaderResourceView(mHistory[0].get(), &srvDesc,
 		CpuDescriptor(DescriptorSlot::HistorySrv0));
 	device->CreateShaderResourceView(mHistory[1].get(), &srvDesc,
@@ -814,6 +837,80 @@ bool RaytracingShadowPass::CreateCompositePipeline(ID3D12Device* device, const s
 	return true;
 }
 
+bool RaytracingShadowPass::CreateVisibilityCopyPipeline(ID3D12Device* device,
+	const std::string& contentRoot)
+{
+	{
+		D3D12_DESCRIPTOR_RANGE1 srvRange = {};
+		srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+		srvRange.NumDescriptors = 1;
+		srvRange.BaseShaderRegister = 0;
+		srvRange.RegisterSpace = 0;
+		srvRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_NONE;
+		srvRange.OffsetInDescriptorsFromTableStart = 0;
+
+		D3D12_ROOT_PARAMETER1 parameters[2] = {};
+		parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+		parameters[0].DescriptorTable.NumDescriptorRanges = 1;
+		parameters[0].DescriptorTable.pDescriptorRanges = &srvRange;
+
+		parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+		parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+		parameters[1].Descriptor.ShaderRegister = 0;
+		parameters[1].Descriptor.RegisterSpace = 0;
+		parameters[1].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_NONE;
+
+		D3D12_ROOT_SIGNATURE_DESC1 signatureDesc = {};
+		signatureDesc.NumParameters = _countof(parameters);
+		signatureDesc.pParameters = parameters;
+		signatureDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+		D3D12_VERSIONED_ROOT_SIGNATURE_DESC versioned = {};
+		versioned.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+		versioned.Desc_1_1 = signatureDesc;
+
+		ComPtr<ID3DBlob> signature;
+		ComPtr<ID3DBlob> error;
+		if (FAILED(D3D12SerializeVersionedRootSignature(&versioned,
+				signature.GetAddressOf(), error.ReleaseAndGetAddressOf())) ||
+			FAILED(device->CreateRootSignature(0, signature->GetBufferPointer(),
+				signature->GetBufferSize(), IID_PPV_ARGS(&mCopyRootSignature))))
+		{
+			printf("[RT] shadow pass: could not create the visibility copy root signature\n");
+			return false;
+		}
+	}
+
+	const std::wstring path = std::wstring(contentRoot.begin(), contentRoot.end())
+		+ L"\\shaders\\rt_shadow_copy.comp.hlsl";
+#if defined(_DEBUG)
+	const UINT compileFlags = D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
+#else
+	const UINT compileFlags = 0;
+#endif
+	ComPtr<ID3DBlob> shaderBlob;
+	ComPtr<ID3DBlob> errors;
+	if (FAILED(D3DCompileFromFile(path.c_str(), nullptr, nullptr, "main", "cs_5_0",
+			compileFlags, 0, shaderBlob.GetAddressOf(), errors.ReleaseAndGetAddressOf())))
+	{
+		printf("[RT] shadow pass: could not compile the visibility copy shader\n");
+		return false;
+	}
+
+	D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDesc = {};
+	pipelineDesc.pRootSignature = mCopyRootSignature.Get();
+	pipelineDesc.CS = {shaderBlob->GetBufferPointer(), shaderBlob->GetBufferSize()};
+	if (FAILED(device->CreateComputePipelineState(&pipelineDesc,
+			IID_PPV_ARGS(&mCopyPipelineState))))
+	{
+		printf("[RT] shadow pass: could not create the visibility copy pipeline state\n");
+		return false;
+	}
+
+	return true;
+}
+
 // ---- per frame -----------------------------------------------------------------------
 
 void RaytracingShadowPass::SetCamera(const DirectX::XMFLOAT3& eye,
@@ -885,7 +982,7 @@ void RaytracingShadowPass::SetShadowStrength(float strength)
 
 void RaytracingShadowPass::Dispatch(ID3D12GraphicsCommandList4* commandList,
 	D3D12_GPU_VIRTUAL_ADDRESS tlasAddress, const D3D12_CPU_DESCRIPTOR_HANDLE& targetRtv,
-	D3D12_GPU_VIRTUAL_ADDRESS firstHitAddress, bool useFirstHit)
+	D3D12_GPU_VIRTUAL_ADDRESS firstHitAddress, bool useFirstHit, bool applyComposite)
 {
 	if (!mReady || !commandList || tlasAddress == 0)
 	{
@@ -1039,24 +1136,42 @@ void RaytracingShadowPass::Dispatch(ID3D12GraphicsCommandList4* commandList,
 	commandList->SetPipelineState(mSpatialPipelineState.Get());
 	commandList->DrawInstanced(3, 1, 0, 0);
 
+	// 5) Linearize the resolved visibility for model_lit. The old composite path darkened
+	//    ambient, GI and emissive terms too; the model now applies this factor only to the
+	//    direct spotlight contribution.
 	Transition(commandList, mResolvedTarget.get(), mResolvedState,
+		D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+	Transition(commandList, mVisibilityBuffer.get(), mVisibilityBufferState,
+		D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+	commandList->SetComputeRootSignature(mCopyRootSignature.Get());
+	commandList->SetComputeRootDescriptorTable(0, GpuDescriptor(DescriptorSlot::ResolvedSrv));
+	commandList->SetComputeRootUnorderedAccessView(1,
+		mVisibilityBuffer->GetGPUVirtualAddress());
+	commandList->SetPipelineState(mCopyPipelineState.Get());
+	commandList->Dispatch((mWidth + 7u) / 8u, (mHeight + 7u) / 8u, 1);
+
+	Transition(commandList, mVisibilityBuffer.get(), mVisibilityBufferState,
 		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
-	// 5) Darken the HDR target where the surface is occluded. The pixel shader returns
-	//    black with alpha = occluded fraction, so SRC_ALPHA/INV_SRC_ALPHA multiplies the
-	//    scene by the visibility factor without ever reading the target itself.
-	commandList->OMSetRenderTargets(1, &targetRtv, FALSE, nullptr);
+	if (applyComposite)
+	{
+		// Legacy whole-image composite. Kept for callers that do not sample the linear
+		// visibility buffer; the model path passes applyComposite=false.
+		Transition(commandList, mResolvedTarget.get(), mResolvedState,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		commandList->OMSetRenderTargets(1, &targetRtv, FALSE, nullptr);
 
-	commandList->SetPipelineState(mCompositePipelineState.Get());
-	commandList->SetGraphicsRootSignature(mCompositeRootSignature.Get());
+		commandList->SetPipelineState(mCompositePipelineState.Get());
+		commandList->SetGraphicsRootSignature(mCompositeRootSignature.Get());
 
-	commandList->SetGraphicsRootDescriptorTable(0, GpuDescriptor(DescriptorSlot::ResolvedSrv));
+		commandList->SetGraphicsRootDescriptorTable(0, GpuDescriptor(DescriptorSlot::ResolvedSrv));
 
-	UINT strengthBits = 0;
-	std::memcpy(&strengthBits, &mShadowStrength, sizeof(strengthBits));
-	commandList->SetGraphicsRoot32BitConstant(1, strengthBits, 0);
+		UINT strengthBits = 0;
+		std::memcpy(&strengthBits, &mShadowStrength, sizeof(strengthBits));
+		commandList->SetGraphicsRoot32BitConstant(1, strengthBits, 0);
 
-	commandList->DrawInstanced(3, 1, 0, 0);
+		commandList->DrawInstanced(3, 1, 0, 0);
+	}
 
 	// 6) Book-keeping for the next frame's reprojection.
 	mHistoryIndex = writeIndex;

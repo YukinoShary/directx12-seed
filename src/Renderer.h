@@ -114,6 +114,9 @@ class Renderer
     GlassWall mGlassWall;
     D3D12ResourcePtr mGlassVertexBuffer;
     D3D12ResourcePtr mGlassIndexBuffer;
+    // One-element float buffer containing 1.0; bound to the shadow visibility root SRV when
+    // ray-traced shadows are unavailable so the shader can still perform a safe Load.
+    D3D12ResourcePtr mShadowVisibilityFallback;
     UINT mGlassIndexCount = 0;
     ID3D12PipelineState* mGlassPipelineState;
 
@@ -170,6 +173,8 @@ class Renderer
         DirectX::XMFLOAT4 skyParams;
         // x: 1 when main-view AO/GI is enabled, y: GI strength, z: AO strength.
         DirectX::XMFLOAT4 aoGiParams;
+        // x: 1 when a ray-traced shadow visibility buffer is bound, y: shadow strength.
+        DirectX::XMFLOAT4 shadowParams;
     } uboVS;
 
     struct alignas(16)
@@ -279,8 +284,8 @@ class Renderer
     bool mRaytracingSupported;
 
     // Sync
-    UINT mFrameIndex;
-    HANDLE mFenceEvent;
-    ID3D12Fence* mFence;
-    UINT64 mFenceValue;
+    UINT mFrameIndex = 0;
+    HANDLE mFenceEvent = nullptr;
+    ID3D12Fence* mFence = nullptr;
+    UINT64 mFenceValue = 0;
 };

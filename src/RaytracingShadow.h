@@ -55,14 +55,19 @@ struct DenoiseConstants
 	// integer pixels, not UVs).
 	DirectX::XMFLOAT4 params;
 	// x: 1 when the history is usable this frame (0 discards it), y: spatial sigma for the
-	// depth-bilateral weights, z: unused, w: Gaussian sigma (in pixels) for the AO/GI
-	// spatial kernel (shadow spatial does not use it).
+	// depth-bilateral weights, z: 1 when AO/GI may reuse GI history (light unchanged;
+	// shadow ignores it), w: Gaussian sigma (in pixels) for the AO/GI spatial kernel
+	// (shadow spatial does not use it).
 	DirectX::XMFLOAT4 params2;
+	// xyz: previous camera position, used by AO/GI to compare the reprojected history's
+	// stored eye distance against the distance from the previous camera. w: unused.
+	DirectX::XMFLOAT4 prevEye = {0.0f, 0.0f, 0.0f, 1.0f};
 };
 
 static_assert(sizeof(DenoiseConstants) <= 256, "denoise constants must fit one 256-byte cbuffer");
 
-// Owns every GPU object the ray traced shadow pass needs (stage 5 layout, all RGBA16F):
+// Owns every GPU object the ray traced shadow pass needs (RGBA32F raw target for
+// reprojection precision, RGBA16F history/resolved targets):
 //
 //   raw        <- raygen            (visibility, ndcZ, eye distance, hit flag)
 //   history[i] <- temporal pass     (accumulated visibility)
@@ -118,17 +123,25 @@ public:
 		return mInstanceAlphaMasks ? mInstanceAlphaMasks->GetGPUVirtualAddress() : 0;
 	}
 
+	// Linearized resolved visibility for the model shader's direct-light shadow factor.
+	D3D12_GPU_VIRTUAL_ADDRESS GetVisibilityBufferAddress() const
+	{
+		return mVisibilityBuffer ? mVisibilityBuffer->GetGPUVirtualAddress() : 0;
+	}
+
 	// How much of the scene a fully occluded pixel loses: 0 = no shadow, 1 = black.
 	// Goes to the composite pass as a root 32-bit constant, so it needs no rebuild.
 	void SetShadowStrength(float strength);
 
-	// Records the ray dispatch, the temporal/spatial resolve and the darkening composite
-	// into `commandList`. When `useFirstHit` is true, the raygen consumes the shared main
-	// first-hit buffer at `firstHitAddress` instead of tracing its own primary ray. The
-	// reflected-camera pass passes false because it has a different view.
+	// Records the ray dispatch, the temporal/spatial resolve, the linear visibility copy and
+	// (when applyComposite is true) the legacy whole-image composite into `commandList`.
+	// When `useFirstHit` is true, the raygen consumes the shared main first-hit buffer at
+	// `firstHitAddress` instead of tracing its own primary ray. The reflected-camera pass
+	// passes false because it has a different view.
 	void Dispatch(ID3D12GraphicsCommandList4* commandList,
 		D3D12_GPU_VIRTUAL_ADDRESS tlasAddress, const D3D12_CPU_DESCRIPTOR_HANDLE& targetRtv,
-		D3D12_GPU_VIRTUAL_ADDRESS firstHitAddress = 0, bool useFirstHit = false);
+		D3D12_GPU_VIRTUAL_ADDRESS firstHitAddress = 0, bool useFirstHit = false,
+		bool applyComposite = true);
 
 private:
 	// Descriptor heap slot layout. This enum is the single source of truth for the slots:
@@ -160,6 +173,7 @@ private:
 	bool CreatePipelines(ID3D12Device5* device5, ID3D12Device* device, const std::string& contentRoot);
 	bool CreateDenoisePipelines(ID3D12Device* device, const std::string& contentRoot);
 	bool CreateCompositePipeline(ID3D12Device* device, const std::string& contentRoot);
+	bool CreateVisibilityCopyPipeline(ID3D12Device* device, const std::string& contentRoot);
 
 	// Transitions `resource` to `after`, updating `state`; does nothing when it already
 	// matches. Keeps the resource-state bookkeeping in one place.
@@ -170,11 +184,13 @@ private:
 	Microsoft::WRL::ComPtr<ID3D12RootSignature> mDenoiseRootSignature;      // temporal (t0 + t1 + b0)
 	Microsoft::WRL::ComPtr<ID3D12RootSignature> mSpatialRootSignature;      // spatial  (t0 + b0)
 	Microsoft::WRL::ComPtr<ID3D12RootSignature> mCompositeRootSignature;
+	Microsoft::WRL::ComPtr<ID3D12RootSignature> mCopyRootSignature;
 	Microsoft::WRL::ComPtr<ID3D12StateObject> mStateObject;
 	Microsoft::WRL::ComPtr<ID3D12StateObjectProperties> mStateObjectProps;
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> mTemporalPipelineState;
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> mSpatialPipelineState;
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> mCompositePipelineState;
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> mCopyPipelineState;
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> mHeap;
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> mRtvHeap;
 
@@ -186,12 +202,14 @@ private:
 	D3D12ResourcePtr mRawTarget;
 	D3D12ResourcePtr mHistory[2];
 	D3D12ResourcePtr mResolvedTarget;
+	D3D12ResourcePtr mVisibilityBuffer;
 
 	D3D12_RESOURCE_STATES mRawState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 	D3D12_RESOURCE_STATES mHistoryState[2] = {
 		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
 		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
 	D3D12_RESOURCE_STATES mResolvedState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	D3D12_RESOURCE_STATES mVisibilityBufferState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
 	ShadowConstants mPendingConstants = {};
 	DenoiseConstants mPendingDenoise = {};

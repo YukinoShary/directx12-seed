@@ -29,14 +29,20 @@ namespace
 	const UINT kGeometryBufferTableSize = kAOGIGeometryBufferTableCount;
 
 	const DXGI_FORMAT kTargetFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+	// NDC z is very close to 1 for the scene's 0.01/1024 projection, where half floats
+	// cannot represent the reprojection position accurately. Only the current raw depth
+	// needs full precision; the history targets can remain 16-bit.
+	const DXGI_FORMAT kRawDepthFormat = DXGI_FORMAT_R32G32B32A32_FLOAT;
 
-	// 2 short AO rays + 1 diffuse GI ray per frame, accumulated in a running average and
+	// 4 short AO rays + 2 diffuse GI rays per frame, accumulated in a running average and
 	// then spatially resolved. The accumulation count saturates instead of using a fixed
 	// exponential weight, so a static view keeps converging to the Monte Carlo mean.
-	const float kMaxHistoryFrames = 64.0f;
+	// At the monitor's 240 Hz Present rate this is about one second of accumulation.
+	const float kMaxHistoryFrames = 256.0f;
 	const float kDepthTolerance = 0.02f;
 	const float kSpatialSigma = 0.02f;
 	const float kSpatialRadiusScale = 1.5f;
+	const float kATrousSteps[] = {1.0f, 2.0f, 4.0f, 8.0f};
 	const float kAORadius = 0.25f;
 	const float kAOStrength = 1.0f;
 	const float kGIStrength = 1.0f;
@@ -93,6 +99,8 @@ void RaytracingAOGIPass::Release()
 	mHistoryColor[1].reset();
 	mHistoryDepth[0].reset();
 	mHistoryDepth[1].reset();
+	mHistoryNormal[0].reset();
+	mHistoryNormal[1].reset();
 	mResolvedColor.reset();
 	mResolvedBuffer.reset();
 	mFirstHit.reset();
@@ -106,6 +114,8 @@ void RaytracingAOGIPass::Release()
 	mHistoryColorState[1] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 	mHistoryDepthState[0] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 	mHistoryDepthState[1] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	mHistoryNormalState[0] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	mHistoryNormalState[1] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 	mResolvedState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 	mResolvedBufferState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 	mFirstHitState = D3D12_RESOURCE_STATE_COMMON;
@@ -239,8 +249,8 @@ bool RaytracingAOGIPass::CreateTargets(ID3D12Device* device, UINT width, UINT he
 	D3D12_HEAP_PROPERTIES heapProperties = {};
 	heapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
 
-	const auto createTarget = [&](const wchar_t* name, bool allowUav, bool allowRenderTarget,
-		D3D12ResourcePtr& out) -> bool
+	const auto createTarget = [&](const wchar_t* name, DXGI_FORMAT format, bool allowUav,
+		bool allowRenderTarget, D3D12ResourcePtr& out) -> bool
 	{
 		D3D12_RESOURCE_DESC description = {};
 		description.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -248,7 +258,7 @@ bool RaytracingAOGIPass::CreateTargets(ID3D12Device* device, UINT width, UINT he
 		description.Height = height;
 		description.DepthOrArraySize = 1;
 		description.MipLevels = 1;
-		description.Format = kTargetFormat;
+		description.Format = format;
 		description.SampleDesc.Count = 1;
 		description.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 		description.Flags = D3D12_RESOURCE_FLAG_NONE;
@@ -273,13 +283,15 @@ bool RaytracingAOGIPass::CreateTargets(ID3D12Device* device, UINT width, UINT he
 		return true;
 	};
 
-	if (!createTarget(L"RT AO/GI raw color", true, false, mRawColor) ||
-		!createTarget(L"RT AO/GI raw depth", true, false, mRawDepth) ||
-		!createTarget(L"RT AO/GI history color 0", false, true, mHistoryColor[0]) ||
-		!createTarget(L"RT AO/GI history color 1", false, true, mHistoryColor[1]) ||
-		!createTarget(L"RT AO/GI history depth 0", false, true, mHistoryDepth[0]) ||
-		!createTarget(L"RT AO/GI history depth 1", false, true, mHistoryDepth[1]) ||
-		!createTarget(L"RT AO/GI resolved color", false, true, mResolvedColor))
+	if (!createTarget(L"RT AO/GI raw color", kTargetFormat, true, false, mRawColor) ||
+		!createTarget(L"RT AO/GI raw depth", kRawDepthFormat, true, false, mRawDepth) ||
+		!createTarget(L"RT AO/GI history color 0", kTargetFormat, false, true, mHistoryColor[0]) ||
+		!createTarget(L"RT AO/GI history color 1", kTargetFormat, false, true, mHistoryColor[1]) ||
+		!createTarget(L"RT AO/GI history depth 0", kTargetFormat, false, true, mHistoryDepth[0]) ||
+		!createTarget(L"RT AO/GI history depth 1", kTargetFormat, false, true, mHistoryDepth[1]) ||
+		!createTarget(L"RT AO/GI history normal 0", kTargetFormat, false, true, mHistoryNormal[0]) ||
+		!createTarget(L"RT AO/GI history normal 1", kTargetFormat, false, true, mHistoryNormal[1]) ||
+		!createTarget(L"RT AO/GI resolved color", kTargetFormat, false, true, mResolvedColor))
 	{
 		return false;
 	}
@@ -306,6 +318,8 @@ bool RaytracingAOGIPass::CreateTargets(ID3D12Device* device, UINT width, UINT he
 	mHistoryColorState[1] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 	mHistoryDepthState[0] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 	mHistoryDepthState[1] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	mHistoryNormalState[0] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	mHistoryNormalState[1] = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 	mResolvedState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 	mResolvedBufferState = D3D12_RESOURCE_STATE_COMMON;
 	mFirstHitState = D3D12_RESOURCE_STATE_COMMON;
@@ -338,6 +352,7 @@ bool RaytracingAOGIPass::CreateTargets(ID3D12Device* device, UINT width, UINT he
 	uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
 	device->CreateUnorderedAccessView(mRawColor.get(), nullptr, &uavDesc,
 		CpuDescriptor(DescriptorSlot::RawColorUav));
+	uavDesc.Format = kRawDepthFormat;
 	device->CreateUnorderedAccessView(mRawDepth.get(), nullptr, &uavDesc,
 		CpuDescriptor(DescriptorSlot::RawDepthUav));
 	D3D12_UNORDERED_ACCESS_VIEW_DESC firstHitUavDesc = {};
@@ -356,8 +371,10 @@ bool RaytracingAOGIPass::CreateTargets(ID3D12Device* device, UINT width, UINT he
 
 	device->CreateShaderResourceView(mRawColor.get(), &srvDesc,
 		CpuDescriptor(DescriptorSlot::RawColorSrv));
+	srvDesc.Format = kRawDepthFormat;
 	device->CreateShaderResourceView(mRawDepth.get(), &srvDesc,
 		CpuDescriptor(DescriptorSlot::RawDepthSrv));
+	srvDesc.Format = kTargetFormat;
 	device->CreateShaderResourceView(mHistoryColor[0].get(), &srvDesc,
 		CpuDescriptor(DescriptorSlot::HistoryColorSrv0));
 	device->CreateShaderResourceView(mHistoryColor[1].get(), &srvDesc,
@@ -366,6 +383,10 @@ bool RaytracingAOGIPass::CreateTargets(ID3D12Device* device, UINT width, UINT he
 		CpuDescriptor(DescriptorSlot::HistoryDepthSrv0));
 	device->CreateShaderResourceView(mHistoryDepth[1].get(), &srvDesc,
 		CpuDescriptor(DescriptorSlot::HistoryDepthSrv1));
+	device->CreateShaderResourceView(mHistoryNormal[0].get(), &srvDesc,
+		CpuDescriptor(DescriptorSlot::HistoryNormalSrv0));
+	device->CreateShaderResourceView(mHistoryNormal[1].get(), &srvDesc,
+		CpuDescriptor(DescriptorSlot::HistoryNormalSrv1));
 	device->CreateShaderResourceView(mResolvedColor.get(), &srvDesc,
 		CpuDescriptor(DescriptorSlot::ResolvedSrv));
 
@@ -390,6 +411,10 @@ bool RaytracingAOGIPass::CreateTargets(ID3D12Device* device, UINT width, UINT he
 		RenderTarget(RenderTargetSlot::HistoryDepth0));
 	device->CreateRenderTargetView(mHistoryDepth[1].get(), nullptr,
 		RenderTarget(RenderTargetSlot::HistoryDepth1));
+	device->CreateRenderTargetView(mHistoryNormal[0].get(), nullptr,
+		RenderTarget(RenderTargetSlot::HistoryNormal0));
+	device->CreateRenderTargetView(mHistoryNormal[1].get(), nullptr,
+		RenderTarget(RenderTargetSlot::HistoryNormal1));
 	device->CreateRenderTargetView(mResolvedColor.get(), nullptr,
 		RenderTarget(RenderTargetSlot::Resolved));
 
@@ -799,10 +824,11 @@ bool RaytracingAOGIPass::CreatePipelines(ID3D12Device5* device5, ID3D12Device* d
 bool RaytracingAOGIPass::CreateDenoisePipelines(ID3D12Device* device, const std::string& contentRoot)
 {
 	{
-		// Root signature: four one-descriptor SRV tables (t0..t3), a root CBV b0 and one
-		// static point sampler (temporal reprojection uses SampleLevel).
-		D3D12_DESCRIPTOR_RANGE1 ranges[4] = {};
-		for (UINT i = 0; i < 4; ++i)
+		// Root signature: six one-descriptor SRV tables (t0..t5), a root CBV b0, one
+		// per-pass root constant (b1, the AO/GI spatial step size), and one static point
+		// sampler (temporal reprojection uses Load).
+		D3D12_DESCRIPTOR_RANGE1 ranges[6] = {};
+		for (UINT i = 0; i < 6; ++i)
 		{
 			ranges[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
 			ranges[i].NumDescriptors = 1;
@@ -812,7 +838,7 @@ bool RaytracingAOGIPass::CreateDenoisePipelines(ID3D12Device* device, const std:
 			ranges[i].OffsetInDescriptorsFromTableStart = 0;
 		}
 
-		D3D12_ROOT_PARAMETER1 parameters[5] = {};
+		D3D12_ROOT_PARAMETER1 parameters[8] = {};
 
 		parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 		parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
@@ -820,13 +846,19 @@ bool RaytracingAOGIPass::CreateDenoisePipelines(ID3D12Device* device, const std:
 		parameters[0].Descriptor.RegisterSpace = 0;
 		parameters[0].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_NONE;
 
-		for (UINT i = 0; i < 4; ++i)
+		for (UINT i = 0; i < 6; ++i)
 		{
 			parameters[i + 1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 			parameters[i + 1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 			parameters[i + 1].DescriptorTable.NumDescriptorRanges = 1;
 			parameters[i + 1].DescriptorTable.pDescriptorRanges = &ranges[i];
 		}
+
+		parameters[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+		parameters[7].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		parameters[7].Constants.ShaderRegister = 1;
+		parameters[7].Constants.RegisterSpace = 0;
+		parameters[7].Constants.Num32BitValues = 1;
 
 		D3D12_STATIC_SAMPLER_DESC sampler = {};
 		sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
@@ -927,7 +959,7 @@ bool RaytracingAOGIPass::CreateDenoisePipelines(ID3D12Device* device, const std:
 	};
 
 	if (!createPipeline(temporalBlob.Get(), true, mTemporalPipelineState.GetAddressOf()) ||
-		!createPipeline(spatialBlob.Get(), false, mSpatialPipelineState.GetAddressOf()))
+		!createPipeline(spatialBlob.Get(), true, mSpatialPipelineState.GetAddressOf()))
 	{
 		printf("[RT] AO/GI pass: could not create the denoise pipeline states\n");
 		return false;
@@ -1023,21 +1055,27 @@ void RaytracingAOGIPass::Dispatch(ID3D12GraphicsCommandList4* commandList,
 	}
 
 	const bool lightChanged = LightChanged(mPendingConstants.light, mPrevLight);
-	// Camera motion is validated per pixel by the temporal reprojection. Only a light edit
-	// invalidates the whole history, because it changes the GI bounce term everywhere.
-	const bool historyUsable = mHistoryValid && mHasPreviousFrame && !lightChanged;
+	// Camera motion is validated per pixel by the temporal reprojection. AO is independent
+	// of the light, so a light edit only invalidates GI history and keeps accumulating AO.
+	const bool historyUsable = mHistoryValid && mHasPreviousFrame;
+	const bool giHistoryUsable = historyUsable && !lightChanged;
 
 	mPendingConstants.aoParams = { kAORadius, kAOStrength,
-		static_cast<float>(mFrameIndex % 64u), 0.0f };
+		static_cast<float>(mFrameIndex & 0xFFFFFu), 0.0f };
 	mPendingConstants.giParams = { kGIStrength, kGIMaxDistance, 0.0f, 0.0f };
-	// Primary rays use the same model+water mask as the main shadow pass so the shared
-	// first-hit buffer is also valid for water pixels. GI still excludes water.
-	mPendingConstants.instanceMasks = { 0x3u, 0x3u, 0x1u, 0x0u };
+	// Primary, AO and GI rays all include the model (bit 0) and the water plane (bit 1),
+	// matching the main shadow primary mask so the shared first-hit buffer is also valid
+	// for water pixels. Water has no material table entry; its GI bounce uses the water
+	// body colour constant in rt_ao_gi.hlsl.
+	mPendingConstants.instanceMasks = { 0x3u, 0x3u, 0x3u, 0x0u };
 
 	mPendingDenoise.prevViewProj = mPrevViewProj;
 	mPendingDenoise.invViewProj = mPendingConstants.camera.invViewProj;
+	mPendingDenoise.prevEye = { mPrevCameraPosition.x, mPrevCameraPosition.y,
+		mPrevCameraPosition.z, 1.0f };
 	mPendingDenoise.params = { kMaxHistoryFrames, kDepthTolerance, 0.0f, 0.0f };
-	mPendingDenoise.params2 = { historyUsable ? 1.0f : 0.0f, kSpatialSigma, 0.0f,
+	mPendingDenoise.params2 = { historyUsable ? 1.0f : 0.0f, kSpatialSigma,
+		giHistoryUsable ? 1.0f : 0.0f,
 		kSpatialRadiusScale };
 
 	// 1) Upload constants.
@@ -1151,6 +1189,10 @@ void RaytracingAOGIPass::Dispatch(ID3D12GraphicsCommandList4* commandList,
 		GpuDescriptor(readIndex == 0u ? DescriptorSlot::HistoryColorSrv0 : DescriptorSlot::HistoryColorSrv1));
 	commandList->SetGraphicsRootDescriptorTable(4,
 		GpuDescriptor(readIndex == 0u ? DescriptorSlot::HistoryDepthSrv0 : DescriptorSlot::HistoryDepthSrv1));
+	commandList->SetGraphicsRootDescriptorTable(5,
+		GpuDescriptor(readIndex == 0u ? DescriptorSlot::HistoryNormalSrv0 : DescriptorSlot::HistoryNormalSrv1));
+	commandList->SetGraphicsRootDescriptorTable(6,
+		GpuDescriptor(DescriptorSlot::FirstHitSrv));
 
 	{
 		D3D12_CPU_DESCRIPTOR_HANDLE targets[2] = {
@@ -1161,31 +1203,85 @@ void RaytracingAOGIPass::Dispatch(ID3D12GraphicsCommandList4* commandList,
 	commandList->SetPipelineState(mTemporalPipelineState.Get());
 	commandList->DrawInstanced(3, 1, 0, 0);
 
-	// 4) Spatial resolve: newly written history -> resolved color.
+	// 4) Spatial resolve: temporal history -> resolved color through four a-trous passes.
+	//    Pass 0 uses the original 5x5 footprint; later passes widen the step only for
+	//    pixels whose AO/GI history has not matured yet. The old history buffer is free
+	//    after the temporal resolve and serves as the ping-pong scratch target, so no
+	//    additional full-resolution texture is required.
 	Transition(commandList, mHistoryColor[writeIndex].get(),
 		mHistoryColorState[writeIndex], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 	Transition(commandList, mHistoryDepth[writeIndex].get(),
 		mHistoryDepthState[writeIndex], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-	Transition(commandList, mResolvedColor.get(), mResolvedState,
-		D3D12_RESOURCE_STATE_RENDER_TARGET);
-
-	D3D12_CPU_DESCRIPTOR_HANDLE resolvedRtv = RenderTarget(RenderTargetSlot::Resolved);
-	commandList->OMSetRenderTargets(1, &resolvedRtv, FALSE, nullptr);
 
 	commandList->SetGraphicsRootSignature(mDenoiseRootSignature.Get());
 	commandList->SetGraphicsRootConstantBufferView(0, mDenoiseConstants->GetGPUVirtualAddress());
-	commandList->SetGraphicsRootDescriptorTable(1,
-		GpuDescriptor(writeIndex == 0u ? DescriptorSlot::HistoryColorSrv0 : DescriptorSlot::HistoryColorSrv1));
 	commandList->SetGraphicsRootDescriptorTable(2,
 		GpuDescriptor(writeIndex == 0u ? DescriptorSlot::HistoryDepthSrv0 : DescriptorSlot::HistoryDepthSrv1));
-	// t2 supplies the primary-ray normals for the normal-aware spatial filter. t3 is unused
-	// by the spatial shader; bind a valid descriptor to satisfy the root signature layout.
+	// t2 supplies the primary-ray normals. t3 supplies the 32-bit current raw depth used to
+	// reconstruct world positions for the plane-distance weight.
 	commandList->SetGraphicsRootDescriptorTable(3,
 		GpuDescriptor(DescriptorSlot::FirstHitSrv));
-	commandList->SetGraphicsRootDescriptorTable(4,
-		GpuDescriptor(writeIndex == 0u ? DescriptorSlot::HistoryDepthSrv0 : DescriptorSlot::HistoryDepthSrv1));
+	commandList->SetGraphicsRootDescriptorTable(4, GpuDescriptor(DescriptorSlot::RawDepthSrv));
+	commandList->SetGraphicsRootDescriptorTable(5,
+		GpuDescriptor(readIndex == 0u ? DescriptorSlot::HistoryNormalSrv0 : DescriptorSlot::HistoryNormalSrv1));
+	commandList->SetGraphicsRootDescriptorTable(6, GpuDescriptor(DescriptorSlot::FirstHitSrv));
 	commandList->SetPipelineState(mSpatialPipelineState.Get());
-	commandList->DrawInstanced(3, 1, 0, 0);
+
+	Transition(commandList, mHistoryNormal[writeIndex].get(),
+		mHistoryNormalState[writeIndex], D3D12_RESOURCE_STATE_RENDER_TARGET);
+
+	const DescriptorSlot colorSlots[] = {
+		writeIndex == 0u ? DescriptorSlot::HistoryColorSrv0 : DescriptorSlot::HistoryColorSrv1,
+		readIndex == 0u ? DescriptorSlot::HistoryColorSrv0 : DescriptorSlot::HistoryColorSrv1,
+		DescriptorSlot::ResolvedSrv,
+		readIndex == 0u ? DescriptorSlot::HistoryColorSrv0 : DescriptorSlot::HistoryColorSrv1,
+	};
+	constexpr UINT kATrousPassCount = _countof(kATrousSteps);
+	for (UINT pass = 0u; pass < kATrousPassCount; ++pass)
+	{
+		const bool outputToScratch = (pass & 1u) == 0u;
+		if (outputToScratch)
+		{
+			Transition(commandList, mHistoryColor[readIndex].get(),
+				mHistoryColorState[readIndex], D3D12_RESOURCE_STATE_RENDER_TARGET);
+			D3D12_CPU_DESCRIPTOR_HANDLE scratchRtv = RenderTarget(
+				readIndex == 0u ? RenderTargetSlot::HistoryColor0 : RenderTargetSlot::HistoryColor1);
+			D3D12_CPU_DESCRIPTOR_HANDLE targets[2] = {scratchRtv,
+				RenderTarget(writeIndex == 0u ? RenderTargetSlot::HistoryNormal0 :
+					RenderTargetSlot::HistoryNormal1)};
+			commandList->OMSetRenderTargets(2, targets, FALSE, nullptr);
+		}
+		else
+		{
+			Transition(commandList, mResolvedColor.get(), mResolvedState,
+				D3D12_RESOURCE_STATE_RENDER_TARGET);
+			D3D12_CPU_DESCRIPTOR_HANDLE resolvedRtv = RenderTarget(RenderTargetSlot::Resolved);
+			D3D12_CPU_DESCRIPTOR_HANDLE targets[2] = {resolvedRtv,
+				RenderTarget(writeIndex == 0u ? RenderTargetSlot::HistoryNormal0 :
+					RenderTargetSlot::HistoryNormal1)};
+			commandList->OMSetRenderTargets(2, targets, FALSE, nullptr);
+		}
+
+		commandList->SetGraphicsRootDescriptorTable(1, GpuDescriptor(colorSlots[pass]));
+		UINT stepBits = 0u;
+		std::memcpy(&stepBits, &kATrousSteps[pass], sizeof(stepBits));
+		commandList->SetGraphicsRoot32BitConstant(7, stepBits, 0);
+		commandList->DrawInstanced(3, 1, 0, 0);
+
+		if (outputToScratch)
+		{
+			Transition(commandList, mHistoryColor[readIndex].get(),
+				mHistoryColorState[readIndex], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		}
+		else if (pass + 1u < kATrousPassCount)
+		{
+			Transition(commandList, mResolvedColor.get(), mResolvedState,
+				D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		}
+	}
+
+	Transition(commandList, mHistoryNormal[writeIndex].get(),
+		mHistoryNormalState[writeIndex], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
 	// The main-view shadow raygen reads first-hit as a root SRV after this pass.
 	Transition(commandList, mFirstHit.get(), mFirstHitState,
@@ -1212,6 +1308,8 @@ void RaytracingAOGIPass::Dispatch(ID3D12GraphicsCommandList4* commandList,
 	mHistoryValid = true;
 	mHasPreviousFrame = true;
 	mPrevViewProj = mPendingConstants.camera.viewProj;
+	mPrevCameraPosition = { mPendingConstants.camera.position.x,
+		mPendingConstants.camera.position.y, mPendingConstants.camera.position.z };
 	mPrevLight = mPendingConstants.light;
 	mFrameIndex += 1u;
 }

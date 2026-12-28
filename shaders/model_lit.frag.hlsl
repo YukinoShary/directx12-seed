@@ -2,6 +2,7 @@ Texture2D gAlbedo : register(t0);
 Texture2D gSphereMap : register(t1);
 Texture2D gAoMap : register(t2);
 StructuredBuffer<float4> gAOGI : register(t4); // linearized resolved: RGB = GI, A = AO
+StructuredBuffer<float> gShadowVisibility : register(t5); // linearized resolved shadow visibility
 SamplerState gSampler : register(s0);
 
 cbuffer MaterialCB : register(b1)
@@ -26,6 +27,7 @@ cbuffer SceneCB : register(b0)
     float4 gMoonColor : packoffset(c18);     // rgb: moonlight colour, a: ambient intensity
     float4 gSkyParams : packoffset(c19);     // x: time, z/w: 1/width, 1/height
     float4 gAOGIParams : packoffset(c20);    // x: enabled, y: GI strength, z: AO strength, w: width
+    float4 gShadowParams : packoffset(c21);  // x: enabled, y: shadow strength, z/w: unused
 };
 
 // Filled by Renderer from SpotLightConfig::Output every frame.
@@ -160,6 +162,21 @@ void frag_main()
         gi = max(aogi.rgb, 0.0f) * gAOGIParams.y;
     }
 
+    // The resolved visibility buffer is applied only to the spotlight's direct diffuse and
+    // specular terms. Ambient, GI and emissive contributions stay unshadowed.
+    float directShadow = 1.0f;
+    const bool shadowEnabled = gShadowParams.x > 0.5f;
+    const uint shadowIndex = shadowEnabled
+        ? min(safePixel.y * aogiWidth + safePixel.x, aogiWidth * aogiHeight - 1u)
+        : 0u;
+    const float visibility = gShadowVisibility.Load(shadowIndex);
+    if (shadowEnabled)
+    {
+        directShadow = 1.0f - (1.0f - saturate(visibility)) * saturate(gShadowParams.y);
+        diffuseSum *= directShadow;
+        specularSum *= directShadow;
+    }
+
     // Moonlight is the ambient light of the scene (the light AO / GI operate on).
     const float3 ambientLight = gMaterialAmbient.rgb * gMoonColor.rgb * gMoonColor.a;
     float3 lit = albedo * (ambientLight * ao + diffuseSum + gi) +
@@ -205,7 +222,7 @@ void frag_main()
         float viewNdotH = saturate(dot(n, normalize(viewDirection + l)));
         float fresnel = 0.04f + 0.96f * pow(1.0f - saturate(dot(n, viewDirection)), 5.0f);
         float clearcoatSpecular = pow(viewNdotH, 128.0f) * fresnel;
-        clearcoat = clearcoatF0 * clearcoatSpecular * 2.5f;
+        clearcoat = clearcoatF0 * clearcoatSpecular * 2.5f * directShadow;
     }
 
     outFragColor = float4(lit + clearcoat, alpha);

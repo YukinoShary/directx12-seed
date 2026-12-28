@@ -43,7 +43,7 @@ struct AOGIMaterialData
 struct AOGIInstanceData
 {
 	uint32_t geometryBase = 0; // added to GeometryIndex()
-	uint32_t flags = 0;        // bit 0: water/ground (excluded from GI bounces)
+	uint32_t flags = 0;        // bit 0: water/ground (no geometry/material table entry)
 	uint32_t pad0 = 0;
 	uint32_t pad1 = 0;
 };
@@ -84,7 +84,7 @@ struct AOGIConstants
 	DirectX::XMFLOAT4 aoParams;
 	// x: GI strength, y: GI max distance, z/w: unused
 	DirectX::XMFLOAT4 giParams;
-	// x: primary ray mask (model + water), y: AO ray mask, z: GI ray mask (model only)
+	// x: primary ray mask (model + water), y: AO ray mask, z: GI ray mask (model + water)
 	DirectX::XMUINT4 instanceMasks;
 };
 
@@ -99,7 +99,8 @@ class ToonMaterialSet;
 
 // Stage 6: ray-traced ambient occlusion + one-bounce diffuse GI for the main camera.
 // It owns its own DXR state object, GPU tables, geometry SRVs, ray outputs, temporal
-// history and spatial resolve. The resolved texture is an RGBA16F target:
+// history and spatial resolve. The resolved texture is an RGBA16F target, while rawDepth
+// is RGBA32F so NDC z survives reprojection; the targets are:
 // RGB = GI radiance, A = AO.
 class RaytracingAOGIPass
 {
@@ -175,6 +176,8 @@ private:
 		HistoryDepthSrv1 = 8,
 		ResolvedSrv = 9,
 		FirstHitSrv = 10,
+		HistoryNormalSrv0 = 11,
+		HistoryNormalSrv1 = 12,
 		Count
 	};
 
@@ -185,6 +188,8 @@ private:
 		HistoryDepth0 = 2,
 		HistoryDepth1 = 3,
 		Resolved = 4,
+		HistoryNormal0 = 5,
+		HistoryNormal1 = 6,
 		Count
 	};
 
@@ -220,6 +225,7 @@ private:
 	D3D12ResourcePtr mRawDepth;
 	D3D12ResourcePtr mHistoryColor[2];
 	D3D12ResourcePtr mHistoryDepth[2];
+	D3D12ResourcePtr mHistoryNormal[2];
 	D3D12ResourcePtr mResolvedColor;
 	D3D12ResourcePtr mResolvedBuffer;
 	D3D12ResourcePtr mFirstHit;
@@ -235,6 +241,9 @@ private:
 	D3D12_RESOURCE_STATES mHistoryDepthState[2] = {
 		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
 		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+	D3D12_RESOURCE_STATES mHistoryNormalState[2] = {
+		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
 	D3D12_RESOURCE_STATES mResolvedState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 	D3D12_RESOURCE_STATES mResolvedBufferState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 	D3D12_RESOURCE_STATES mFirstHitState = D3D12_RESOURCE_STATE_COMMON;
@@ -247,6 +256,7 @@ private:
 	D3D12_GPU_VIRTUAL_ADDRESS mHitGroupAddress = 0;
 
 	DirectX::XMFLOAT4X4 mPrevViewProj = {};
+	DirectX::XMFLOAT3 mPrevCameraPosition = {0.0f, 0.0f, 0.0f};
 	AOGILightConstants mPrevLight = {};
 	bool mHasPreviousFrame = false;
 	UINT mHistoryIndex = 0;
