@@ -33,7 +33,9 @@ Personal work in progress, not a production renderer.
 - Static posed SDKMESH character with toon materials and ray-traced shadows.
 - Ray-traced ambient occlusion and one-bounce diffuse GI for the main view: short
   cosine-weighted AO rays and a long GI bounce ray per pixel, per-subset material/geometry
-  tables, temporal accumulation with reprojection and a 3x3 depth-aware spatial filter.
+  tables, temporal reprojection with a running average (up to 64 frames), and a 5x5
+  depth- and normal-aware spatial filter. Camera motion keeps the history that still
+  reprojects instead of clearing the whole screen.
 - Shared main-view first hit: the AO/GI primary raygen writes world normal, material /
   instance / geometry IDs and hit depth/distance to a shared buffer. The main shadow pass
   consumes that hit instead of tracing its own primary ray; the reflected-camera shadow

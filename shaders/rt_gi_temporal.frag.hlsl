@@ -3,11 +3,13 @@
 // t0 rawColor = (GI.rgb, AO)
 // t1 rawDepth = (ndcZ, eyeDistance, hit, 0)
 // t2 previous accumulated color
-// t3 previous depth (same layout as rawDepth)
+// t3 previous depth (ndcZ, eyeDistance, hit, accumulated frame count)
 //
 // A separate depth history is required because the color history has no spare channel for
-// the reprojection depth. Invalid history (camera/light jump, disocclusion, background)
-// falls back to this frame's raw samples.
+// the reprojection depth and accumulation count. Invalid history (light edit, disocclusion,
+// background) falls back to this frame's raw samples. Otherwise the new sample is folded
+// into a running average instead of a fixed exponential weight, so a static view keeps
+// converging toward the Monte Carlo mean. The count saturates at gParams.x.
 
 Texture2D<float4> gRawColor : register(t0);
 Texture2D<float4> gRawDepth : register(t1);
@@ -19,7 +21,7 @@ cbuffer DenoiseCB : register(b0)
 {
     row_major float4x4 gPrevViewProj;
     row_major float4x4 gInvViewProj;
-    float4 gParams;    // x: history weight, y: relative depth tolerance
+    float4 gParams;    // x: maximum accumulated frames, y: relative depth tolerance
     float4 gParams2;   // x: history valid, y: spatial sigma
 };
 
@@ -51,7 +53,9 @@ PSOutput main(float4 position : SV_Position, float2 uv : TEXCOORD0)
     float2 previousUv = previousClip.xy / max(previousClip.w, 1e-5f);
     previousUv = float2(previousUv.x * 0.5f + 0.5f, 0.5f - previousUv.y * 0.5f);
 
+    const float maxHistoryFrames = max(gParams.x, 1.0f);
     float4 accumulated = raw;
+    float sampleCount = 1.0f;
     const bool inBounds = all(previousUv >= 0.0f) && all(previousUv <= 1.0f);
 
     if (gParams2.x > 0.5f && inBounds && previousClip.w > 0.0f)
@@ -63,11 +67,17 @@ PSOutput main(float4 position : SV_Position, float2 uv : TEXCOORD0)
 
         if (previousDepth.z > 0.5f && depthDifference < tolerance)
         {
-            accumulated = lerp(raw, previousColor, gParams.x);
+            const float previousCount = min(previousDepth.w, maxHistoryFrames);
+            if (previousCount > 0.0f)
+            {
+                const float alpha = 1.0f / (previousCount + 1.0f);
+                accumulated = lerp(raw, previousColor, 1.0f - alpha);
+                sampleCount = min(previousCount + 1.0f, maxHistoryFrames);
+            }
         }
     }
 
     result.color = accumulated;
-    result.depth = depth;
+    result.depth = float4(depth.xyz, sampleCount);
     return result;
 }

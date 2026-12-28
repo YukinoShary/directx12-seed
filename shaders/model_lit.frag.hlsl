@@ -139,18 +139,23 @@ void frag_main()
     // enable flag to zero and keep neutral values.
     float ao = 1.0f;
     float3 gi = float3(0.0f, 0.0f, 0.0f);
-    if (gAOGIParams.x > 0.5f)
+    // The resolved buffer is read through a root SRV. When AO/GI is disabled that SRV is a
+    // small fallback UBO, so the load index must stay valid even if D3DCompile hoists the
+    // load above this branch. Index 0 is always inside the fallback buffer.
+    const bool aogiEnabled = gAOGIParams.x > 0.5f;
+    const uint2 aogiPixel = (uint2)inClipPos.xy;
+    const uint aogiWidth = max(1u, (uint)round(1.0f / max(gSkyParams.z, 1e-6f)));
+    const uint aogiHeight = max(1u, (uint)round(1.0f / max(gSkyParams.w, 1e-6f)));
+    // Clamp the index before loading. The compiler can hoist a load inside a bounds
+    // branch above the guard; an unconditional clamped index keeps the VA in range
+    // and avoids the D3DCompile miscompilation that caused a TDR when zoomed in.
+    const uint2 safePixel = min(aogiPixel, uint2(aogiWidth - 1u, aogiHeight - 1u));
+    const uint aogiIndex = aogiEnabled
+        ? min(safePixel.y * aogiWidth + safePixel.x, aogiWidth * aogiHeight - 1u)
+        : 0u;
+    const float4 aogi = gAOGI.Load(aogiIndex);
+    if (aogiEnabled)
     {
-        const uint2 aogiPixel = (uint2)inClipPos.xy;
-        const uint aogiWidth = max(1u, (uint)round(1.0f / max(gSkyParams.z, 1e-6f)));
-        const uint aogiHeight = max(1u, (uint)round(1.0f / max(gSkyParams.w, 1e-6f)));
-        // Clamp the index before loading. The compiler can hoist a load inside a bounds
-        // branch above the guard; an unconditional clamped index keeps the VA in range
-        // and avoids the D3DCompile miscompilation that caused a TDR when zoomed in.
-        const uint2 safePixel = min(aogiPixel, uint2(aogiWidth - 1u, aogiHeight - 1u));
-        const uint aogiIndex = min(safePixel.y * aogiWidth + safePixel.x,
-                                   aogiWidth * aogiHeight - 1u);
-        const float4 aogi = gAOGI.Load(aogiIndex);
         ao = lerp(1.0f, saturate(aogi.a), saturate(gAOGIParams.z));
         gi = max(aogi.rgb, 0.0f) * gAOGIParams.y;
     }

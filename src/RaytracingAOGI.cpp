@@ -30,12 +30,13 @@ namespace
 
 	const DXGI_FORMAT kTargetFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
-	// Tuned conservatively for the first revision: 2 short AO rays + 1 diffuse GI ray per
-	// frame, accumulated over roughly ten frames and then spatially resolved.
-	const float kCameraJumpThreshold = 0.5f;
-	const float kHistoryWeight = 0.9f;
+	// 2 short AO rays + 1 diffuse GI ray per frame, accumulated in a running average and
+	// then spatially resolved. The accumulation count saturates instead of using a fixed
+	// exponential weight, so a static view keeps converging to the Monte Carlo mean.
+	const float kMaxHistoryFrames = 64.0f;
 	const float kDepthTolerance = 0.02f;
 	const float kSpatialSigma = 0.02f;
+	const float kSpatialRadiusScale = 1.5f;
 	const float kAORadius = 0.25f;
 	const float kAOStrength = 1.0f;
 	const float kGIStrength = 1.0f;
@@ -367,6 +368,19 @@ bool RaytracingAOGIPass::CreateTargets(ID3D12Device* device, UINT width, UINT he
 		CpuDescriptor(DescriptorSlot::HistoryDepthSrv1));
 	device->CreateShaderResourceView(mResolvedColor.get(), &srvDesc,
 		CpuDescriptor(DescriptorSlot::ResolvedSrv));
+
+	// The spatial pass reads the primary-ray world normal from the shared first-hit buffer
+	// to keep AO/GI from bleeding across geometric creases.
+	D3D12_SHADER_RESOURCE_VIEW_DESC firstHitSrvDesc = {};
+	firstHitSrvDesc.Format = DXGI_FORMAT_UNKNOWN;
+	firstHitSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+	firstHitSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	firstHitSrvDesc.Buffer.FirstElement = 0;
+	firstHitSrvDesc.Buffer.NumElements = width * height;
+	firstHitSrvDesc.Buffer.StructureByteStride = sizeof(AOGIFirstHitSurface);
+	firstHitSrvDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+	device->CreateShaderResourceView(mFirstHit.get(), &firstHitSrvDesc,
+		CpuDescriptor(DescriptorSlot::FirstHitSrv));
 
 	device->CreateRenderTargetView(mHistoryColor[0].get(), nullptr,
 		RenderTarget(RenderTargetSlot::HistoryColor0));
@@ -1008,17 +1022,10 @@ void RaytracingAOGIPass::Dispatch(ID3D12GraphicsCommandList4* commandList,
 		return;
 	}
 
-	const bool cameraJump =
-		[&]()
-		{
-			const float dx = mPendingConstants.camera.position.x - mPrevCameraPosition.x;
-			const float dy = mPendingConstants.camera.position.y - mPrevCameraPosition.y;
-			const float dz = mPendingConstants.camera.position.z - mPrevCameraPosition.z;
-			return (dx * dx + dy * dy + dz * dz) >
-				(kCameraJumpThreshold * kCameraJumpThreshold);
-		}();
 	const bool lightChanged = LightChanged(mPendingConstants.light, mPrevLight);
-	const bool historyUsable = mHistoryValid && mHasPreviousFrame && !cameraJump && !lightChanged;
+	// Camera motion is validated per pixel by the temporal reprojection. Only a light edit
+	// invalidates the whole history, because it changes the GI bounce term everywhere.
+	const bool historyUsable = mHistoryValid && mHasPreviousFrame && !lightChanged;
 
 	mPendingConstants.aoParams = { kAORadius, kAOStrength,
 		static_cast<float>(mFrameIndex % 64u), 0.0f };
@@ -1029,8 +1036,9 @@ void RaytracingAOGIPass::Dispatch(ID3D12GraphicsCommandList4* commandList,
 
 	mPendingDenoise.prevViewProj = mPrevViewProj;
 	mPendingDenoise.invViewProj = mPendingConstants.camera.invViewProj;
-	mPendingDenoise.params = { kHistoryWeight, kDepthTolerance, 0.0f, 0.0f };
-	mPendingDenoise.params2 = { historyUsable ? 1.0f : 0.0f, kSpatialSigma, 0.0f, 0.0f };
+	mPendingDenoise.params = { kMaxHistoryFrames, kDepthTolerance, 0.0f, 0.0f };
+	mPendingDenoise.params2 = { historyUsable ? 1.0f : 0.0f, kSpatialSigma, 0.0f,
+		kSpatialRadiusScale };
 
 	// 1) Upload constants.
 	const D3D12_RANGE writtenConstants = { 0, sizeof(AOGIConstants) };
@@ -1105,9 +1113,10 @@ void RaytracingAOGIPass::Dispatch(ID3D12GraphicsCommandList4* commandList,
 		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 	Transition(commandList, mRawDepth.get(), mRawDepthState,
 		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-	// The main shadow pass consumes this as a root SRV after the AO/GI dispatch.
+	// The spatial pass consumes the first-hit normals in the pixel shader, then the main
+	// shadow pass consumes the same buffer as a root SRV in its ray-generation shader.
 	Transition(commandList, mFirstHit.get(), mFirstHitState,
-		D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+		D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
 	const UINT readIndex = mHistoryIndex;
 	const UINT writeIndex = mHistoryIndex ^ 1u;
@@ -1169,14 +1178,18 @@ void RaytracingAOGIPass::Dispatch(ID3D12GraphicsCommandList4* commandList,
 		GpuDescriptor(writeIndex == 0u ? DescriptorSlot::HistoryColorSrv0 : DescriptorSlot::HistoryColorSrv1));
 	commandList->SetGraphicsRootDescriptorTable(2,
 		GpuDescriptor(writeIndex == 0u ? DescriptorSlot::HistoryDepthSrv0 : DescriptorSlot::HistoryDepthSrv1));
-	// t2/t3 are unused by the spatial shader; bind valid descriptors to satisfy the root
-	// signature's static layout.
+	// t2 supplies the primary-ray normals for the normal-aware spatial filter. t3 is unused
+	// by the spatial shader; bind a valid descriptor to satisfy the root signature layout.
 	commandList->SetGraphicsRootDescriptorTable(3,
-		GpuDescriptor(writeIndex == 0u ? DescriptorSlot::HistoryColorSrv0 : DescriptorSlot::HistoryColorSrv1));
+		GpuDescriptor(DescriptorSlot::FirstHitSrv));
 	commandList->SetGraphicsRootDescriptorTable(4,
 		GpuDescriptor(writeIndex == 0u ? DescriptorSlot::HistoryDepthSrv0 : DescriptorSlot::HistoryDepthSrv1));
 	commandList->SetPipelineState(mSpatialPipelineState.Get());
 	commandList->DrawInstanced(3, 1, 0, 0);
+
+	// The main-view shadow raygen reads first-hit as a root SRV after this pass.
+	Transition(commandList, mFirstHit.get(), mFirstHitState,
+		D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
 	Transition(commandList, mResolvedColor.get(), mResolvedState,
 		D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -1199,8 +1212,6 @@ void RaytracingAOGIPass::Dispatch(ID3D12GraphicsCommandList4* commandList,
 	mHistoryValid = true;
 	mHasPreviousFrame = true;
 	mPrevViewProj = mPendingConstants.camera.viewProj;
-	mPrevCameraPosition = { mPendingConstants.camera.position.x,
-		mPendingConstants.camera.position.y, mPendingConstants.camera.position.z };
 	mPrevLight = mPendingConstants.light;
 	mFrameIndex += 1u;
 }

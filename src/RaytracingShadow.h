@@ -50,11 +50,13 @@ struct DenoiseConstants
 {
 	DirectX::XMFLOAT4X4 prevViewProj;   // previous frame view * projection (reprojection)
 	DirectX::XMFLOAT4X4 invViewProj;    // current inverse view * projection (unprojection)
-	// x: history weight (0.9 = ~10 frame window), y: relative depth tolerance for the
-	// reprojection test, z/w: unused (both passes index integer pixels, not UVs).
+	// x: temporal history weight (shadow) or maximum accumulated frame count (AO/GI), y:
+	// relative depth tolerance for the reprojection test, z/w: unused (both passes index
+	// integer pixels, not UVs).
 	DirectX::XMFLOAT4 params;
 	// x: 1 when the history is usable this frame (0 discards it), y: spatial sigma for the
-	// bilateral weights, z/w: unused.
+	// depth-bilateral weights, z: unused, w: Gaussian sigma (in pixels) for the AO/GI
+	// spatial kernel (shadow spatial does not use it).
 	DirectX::XMFLOAT4 params2;
 };
 

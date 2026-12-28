@@ -174,6 +174,7 @@ private:
 		HistoryDepthSrv0 = 7,
 		HistoryDepthSrv1 = 8,
 		ResolvedSrv = 9,
+		FirstHitSrv = 10,
 		Count
 	};
 
@@ -246,7 +247,6 @@ private:
 	D3D12_GPU_VIRTUAL_ADDRESS mHitGroupAddress = 0;
 
 	DirectX::XMFLOAT4X4 mPrevViewProj = {};
-	DirectX::XMFLOAT3 mPrevCameraPosition = {0.0f, 0.0f, 0.0f};
 	AOGILightConstants mPrevLight = {};
 	bool mHasPreviousFrame = false;
 	UINT mHistoryIndex = 0;
